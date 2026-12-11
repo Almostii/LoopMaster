@@ -1,18 +1,18 @@
 import { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { AppSettings } from "../types";
-import { getAppVersion } from "../api";
+import { checkLatestRelease, getAppVersion } from "../api";
 
 /** GitHub 公开仓库更新源。 */
 const UPDATE_REPO = "Almostii/LoopMaster";
-const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
 const UPDATE_PAGE = `https://github.com/${UPDATE_REPO}/releases/latest`;
 
 interface UpdateInfo {
   current: string;
   latest: string;
   hasUpdate: boolean;
-  notes?: string;
+  /** 最新版本的 Releases 页面地址。 */
+  page: string;
 }
 
 /** 语义化版本号比较：v0.1.0 / 0.1.0 均可；返回 a > b。 */
@@ -62,17 +62,12 @@ export default function SettingsView({
     setUpdate(null);
     try {
       const current = await getAppVersion();
-      const res = await fetch(UPDATE_API, { headers: { Accept: "application/vnd.github+json" } });
-      if (!res.ok) {
-        throw new Error(`GitHub 响应 ${res.status}`);
-      }
-      const data = await res.json();
-      const latest: string = data.tag_name ?? "";
+      const release = await checkLatestRelease();
       setUpdate({
         current,
-        latest,
-        hasUpdate: isNewer(latest, current),
-        notes: typeof data.body === "string" ? data.body : undefined,
+        latest: release.latest,
+        hasUpdate: isNewer(release.latest, current),
+        page: release.page,
       });
     } catch (e) {
       setError(`检查更新失败：${e instanceof Error ? e.message : String(e)}`);
@@ -81,8 +76,8 @@ export default function SettingsView({
     }
   }
 
-  function handleDownload() {
-    void openUrl(UPDATE_PAGE);
+  function handleDownload(page?: string) {
+    void openUrl(page ?? UPDATE_PAGE);
   }
 
   return (
@@ -201,7 +196,7 @@ export default function SettingsView({
                 <button
                   type="button"
                   className="btn-secondary btn-download"
-                  onClick={handleDownload}
+                  onClick={() => handleDownload(update.page)}
                 >
                   去下载
                 </button>

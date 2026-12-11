@@ -70,12 +70,14 @@ struct ProcessBrief {
 struct FirewallCheckResult {
     /// UDP 6980 端口当前是否可绑定（未被占用）。
     port_available: bool,
-    /// 两条放行规则是否都已存在（VBAN UDP + Web TCP）。
+    /// 三条放行规则是否都已存在（VBAN UDP + Web TCP + 监听媒体 WebRTC UDP）。
     rule_exists: bool,
     /// VBAN（UDP 6980）入站规则是否存在。
     vban_rule_exists: bool,
     /// Web 控制台（TCP）入站规则是否存在。
     web_rule_exists: bool,
+    /// 监听媒体（WebRTC，程序级 UDP）入站规则是否存在。
+    webrtc_rule_exists: bool,
     /// 防火墙检测是否成功（平台支持）。
     checked: bool,
     /// 面向用户的引导信息。
@@ -92,6 +94,20 @@ const FW_RULE_VBAN_UDP: &str = "LoopMaster-VBAN-UDP";
 const FW_RULE_WEB_TCP: &str = "LoopMaster-Web-TCP";
 /// 历史遗留规则名（含空格被 netsh 截断产物），放行时一并清理。
 const FW_RULE_LEGACY: &str = "LoopMaster";
+/// 监听媒体（WebRTC）程序级 UDP 放行规则名。
+///
+/// WebRTC 音频走随机 UDP 端口，无法按端口放行，只能按程序路径放行；
+/// 规则挂在当前可执行文件上，开发版与安装版各自独立成规则。
+const FW_RULE_WEBRTC_UDP: &str = "LoopMaster-WebRTC-UDP";
+
+/// WebRTC 媒体 UDP 程序级放行命令（基于当前进程的可执行路径）。
+fn webrtc_udp_rule_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!(
+        "netsh advfirewall firewall add rule name=\"{FW_RULE_WEBRTC_UDP}\" dir=in action=allow protocol=UDP program=\"{}\" profile=any | Out-Null",
+        exe.display()
+    ))
+}
 
 /// 局域网发现的 VBAN 节点概要。
 #[derive(Clone, Serialize)]
@@ -504,6 +520,48 @@ fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// 检查更新结果。
+#[derive(serde::Serialize)]
+struct LatestRelease {
+    /// 最新版本标签（如 "v1.2.1"）。
+    latest: String,
+    /// 对应的 Releases 页面地址（供浏览器打开下载）。
+    page: String,
+}
+
+/// 通过 Releases 页 302 跳转探测最新版本。
+///
+/// 故意不走 GitHub API：未认证限额每 IP 每小时 60 次，走代理的共享出口 IP
+/// 几乎必然超限（403）。Releases 页跳转目标是同站 URL，跟随重定向后
+/// 从最终地址解析出标签即可，无限额。
+#[tauri::command]
+async fn check_latest_release() -> Result<LatestRelease, String> {
+    const RELEASES_LATEST: &str = "https://github.com/Almostii/LoopMaster/releases/latest";
+    let agent = ureq::AgentBuilder::new().build();
+    let res = agent.get(RELEASES_LATEST).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => {
+            if code == 403 || code == 429 {
+                format!("GitHub 响应 {code}（限流或被拒），请稍后重试")
+            } else {
+                format!("GitHub 响应 {code}")
+            }
+        }
+        other => format!("网络错误：{other}"),
+    })?;
+    let url = res.get_url().to_string();
+    if !url.contains("/releases/tag/") {
+        return Err(format!("无法从跳转地址解析版本：{url}"));
+    }
+    let latest = url.rsplit('/').next().unwrap_or_default().to_string();
+    if latest.is_empty() {
+        return Err(format!("无法从跳转地址解析版本：{url}"));
+    }
+    Ok(LatestRelease {
+        latest,
+        page: url,
+    })
+}
+
 /// 返回本机网络身份（node_id/device_name/network_enabled/web_port）。
 #[tauri::command]
 fn get_node_identity(state: tauri::State<'_, Arc<AppState>>) -> NodeIdentityBrief {
@@ -540,8 +598,14 @@ fn firewall_rule_exists(name: &str) -> Option<bool> {
 
 /// 构造手动放行命令（UAC 不可用或自动放行失败时给用户复制执行）。
 fn manual_firewall_commands(web_port: u16) -> String {
+    let webrtc = webrtc_udp_rule_command().unwrap_or_default();
     format!(
-        "netsh advfirewall firewall add rule name=\"{FW_RULE_VBAN_UDP}\" dir=in action=allow protocol=UDP localport={VBAN_SERVICE_PORT} profile=any remoteip=localsubnet && netsh advfirewall firewall add rule name=\"{FW_RULE_WEB_TCP}\" dir=in action=allow protocol=TCP localport={web_port} profile=any remoteip=localsubnet"
+        "netsh advfirewall firewall add rule name=\"{FW_RULE_VBAN_UDP}\" dir=in action=allow protocol=UDP localport={VBAN_SERVICE_PORT} profile=any remoteip=localsubnet && netsh advfirewall firewall add rule name=\"{FW_RULE_WEB_TCP}\" dir=in action=allow protocol=TCP localport={web_port} profile=any remoteip=localsubnet{}",
+        if webrtc.is_empty() {
+            String::new()
+        } else {
+            format!(" && {webrtc}")
+        }
     )
 }
 
@@ -551,13 +615,21 @@ fn firewall_result(
     port_available: bool,
     vban_rule_exists: bool,
     web_rule_exists: bool,
+    webrtc_rule_exists: bool,
     checked: bool,
 ) -> FirewallCheckResult {
-    let rule_exists = vban_rule_exists && web_rule_exists;
+    let rule_exists = vban_rule_exists && web_rule_exists && webrtc_rule_exists;
     let message = if !checked {
         "当前平台未检查防火墙规则。".to_owned()
     } else if rule_exists && port_available {
-        format!("防火墙已放行：UDP {VBAN_SERVICE_PORT}（VBAN）与 TCP {web_port}（Web 控制台）。")
+        format!(
+            "防火墙已放行：UDP {VBAN_SERVICE_PORT}（VBAN）、TCP {web_port}（Web 控制台）与监听媒体（WebRTC UDP）。"
+        )
+    } else if vban_rule_exists && web_rule_exists && !webrtc_rule_exists {
+        format!(
+            "VBAN 与 Web 控制台已放行，但网页端监听的 WebRTC UDP 未放行（手机监听会无声）。请点「一键放行」或在管理员终端运行：{}",
+            webrtc_udp_rule_command().unwrap_or_default()
+        )
     } else if rule_exists {
         format!("防火墙规则已存在，但 UDP {VBAN_SERVICE_PORT} 端口当前被占用。")
     } else {
@@ -567,6 +639,9 @@ fn firewall_result(
         }
         if !web_rule_exists {
             missing.push(format!("TCP {web_port}（Web 控制台）"));
+        }
+        if !webrtc_rule_exists {
+            missing.push("UDP（网页端监听/WebRTC，程序级放行）".to_owned());
         }
         format!(
             "尚未放行：{}。请在管理员终端运行：{}",
@@ -580,6 +655,7 @@ fn firewall_result(
         rule_exists,
         vban_rule_exists,
         web_rule_exists,
+        webrtc_rule_exists,
         checked,
         message,
     }
@@ -600,16 +676,17 @@ fn check_network_firewall(state: tauri::State<'_, Arc<AppState>>) -> FirewallChe
     let port_available = std::net::UdpSocket::bind("0.0.0.0:6980").is_ok();
 
     // 2) 逐条查询规则：仅 Windows 支持；任一条查询执行失败即标记未检查。
-    let (vban_rule_exists, web_rule_exists, checked) = if cfg!(windows) {
+    let (vban_rule_exists, web_rule_exists, webrtc_rule_exists, checked) = if cfg!(windows) {
         match (
             firewall_rule_exists(FW_RULE_VBAN_UDP),
             firewall_rule_exists(FW_RULE_WEB_TCP),
+            firewall_rule_exists(FW_RULE_WEBRTC_UDP),
         ) {
-            (Some(vban), Some(web)) => (vban, web, true),
-            _ => (false, false, false),
+            (Some(vban), Some(web), Some(webrtc)) => (vban, web, webrtc, true),
+            _ => (false, false, false, false),
         }
     } else {
-        (false, false, false)
+        (false, false, false, false)
     };
 
     firewall_result(
@@ -617,6 +694,7 @@ fn check_network_firewall(state: tauri::State<'_, Arc<AppState>>) -> FirewallChe
         port_available,
         vban_rule_exists,
         web_rule_exists,
+        webrtc_rule_exists,
         checked,
     )
 }
@@ -646,12 +724,20 @@ fn enable_network_firewall(
 
     let vban_rule_exists = firewall_rule_exists(FW_RULE_VBAN_UDP).unwrap_or(false);
     let web_rule_exists = firewall_rule_exists(FW_RULE_WEB_TCP).unwrap_or(false);
+    let webrtc_rule_exists = firewall_rule_exists(FW_RULE_WEBRTC_UDP).unwrap_or(false);
     let legacy_exists = firewall_rule_exists(FW_RULE_LEGACY).unwrap_or(false);
-    // 无需任何改动（两条规则都在且无遗留）时直接返回，**不触发 UAC**；
+    // 无需任何改动（三条规则都在且无遗留）时直接返回，**不触发 UAC**；
     // 存在遗留规则时仍走一次提权清理（清理完成后即永久免提权）。
-    if vban_rule_exists && web_rule_exists && !legacy_exists {
-        log_line("enable_network_firewall: 两条规则均已存在且无遗留，跳过提权");
-        return Ok(firewall_result(web_port, port_available, true, true, true));
+    if vban_rule_exists && web_rule_exists && webrtc_rule_exists && !legacy_exists {
+        log_line("enable_network_firewall: 三条规则均已存在且无遗留，跳过提权");
+        return Ok(firewall_result(
+            web_port,
+            port_available,
+            true,
+            true,
+            true,
+            true,
+        ));
     }
 
     // 提权脚本：一个 UAC 内完成清理 + 补缺失规则（netsh 命令写进临时 ps1，
@@ -672,6 +758,12 @@ fn enable_network_firewall(
         lines.push(format!(
             "netsh advfirewall firewall add rule name=\"{FW_RULE_WEB_TCP}\" dir=in action=allow protocol=TCP localport={web_port} profile=any remoteip=localsubnet | Out-Null"
         ));
+    }
+    if !webrtc_rule_exists {
+        match webrtc_udp_rule_command() {
+            Some(cmd) => lines.push(cmd),
+            None => log_line("enable_network_firewall: 无法定位当前可执行文件，跳过 WebRTC UDP 规则"),
+        }
     }
     lines.push("exit $LASTEXITCODE".to_owned());
 
@@ -701,13 +793,17 @@ fn enable_network_firewall(
     // 逐条复核：UAC 通过但规则仍缺失时不再静默成功。
     let vban_rule_exists = firewall_rule_exists(FW_RULE_VBAN_UDP).unwrap_or(false);
     let web_rule_exists = firewall_rule_exists(FW_RULE_WEB_TCP).unwrap_or(false);
-    if !vban_rule_exists || !web_rule_exists {
+    let webrtc_rule_exists = firewall_rule_exists(FW_RULE_WEBRTC_UDP).unwrap_or(false);
+    if !vban_rule_exists || !web_rule_exists || !webrtc_rule_exists {
         let mut missing = Vec::new();
         if !vban_rule_exists {
             missing.push(format!("UDP {VBAN_SERVICE_PORT}（{FW_RULE_VBAN_UDP}）"));
         }
         if !web_rule_exists {
             missing.push(format!("TCP {web_port}（{FW_RULE_WEB_TCP}）"));
+        }
+        if !webrtc_rule_exists {
+            missing.push(format!("UDP（{FW_RULE_WEBRTC_UDP}）"));
         }
         return Err(format!(
             "防火墙规则校验失败，仍缺少：{}。请手动执行：{}",
@@ -716,12 +812,13 @@ fn enable_network_firewall(
         ));
     }
 
-    log_line("enable_network_firewall: 两条规则均已放行");
+    log_line("enable_network_firewall: 三条规则均已放行");
     Ok(firewall_result(
         web_port,
         port_available,
         vban_rule_exists,
         web_rule_exists,
+        webrtc_rule_exists,
         true,
     ))
 }
@@ -2520,6 +2617,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_app_version,
+            check_latest_release,
             get_node_identity,
             get_network_nodes,
             check_network_firewall,

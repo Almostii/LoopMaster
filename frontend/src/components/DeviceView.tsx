@@ -292,12 +292,13 @@ export default function DeviceView() {
       const message =
         e instanceof Error
           ? e.message
-          : "防火墙未放行。需要放行 VBAN（UDP 6980）与 Web 控制台（TCP）入站。";
+          : "防火墙未放行。需要放行 VBAN（UDP 6980）、Web 控制台（TCP）与监听媒体（WebRTC UDP）。";
       setFirewall({
         port_available: true,
         rule_exists: false,
         vban_rule_exists: false,
         web_rule_exists: false,
+        webrtc_rule_exists: false,
         checked: true,
         message,
       });
@@ -307,6 +308,7 @@ export default function DeviceView() {
         rule_exists: false,
         vban_rule_exists: false,
         web_rule_exists: false,
+        webrtc_rule_exists: false,
         checked: true,
         message,
       };
@@ -335,6 +337,7 @@ export default function DeviceView() {
               rule_exists: false,
               vban_rule_exists: false,
               web_rule_exists: false,
+              webrtc_rule_exists: false,
               checked: true,
               message,
             },
