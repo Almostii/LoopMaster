@@ -100,12 +100,26 @@ const FW_RULE_LEGACY: &str = "LoopMaster";
 /// 规则挂在当前可执行文件上，开发版与安装版各自独立成规则。
 const FW_RULE_WEBRTC_UDP: &str = "LoopMaster-WebRTC-UDP";
 
-/// WebRTC 媒体 UDP 程序级放行命令（基于当前进程的可执行路径）。
-fn webrtc_udp_rule_command() -> Option<String> {
+/// WebRTC 媒体 UDP 程序级放行命令（纯 netsh 命令，不含 PowerShell 管道，供用户手动复制）。
+fn webrtc_udp_rule_command_raw() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     Some(format!(
-        "netsh advfirewall firewall add rule name=\"{FW_RULE_WEBRTC_UDP}\" dir=in action=allow protocol=UDP program=\"{}\" profile=any | Out-Null",
+        "netsh advfirewall firewall add rule name=\"{FW_RULE_WEBRTC_UDP}\" dir=in action=allow protocol=UDP program=\"{}\" profile=any",
         exe.display()
+    ))
+}
+
+/// PowerShell 单引号字面量转义（`'` → `''`），防止路径含单引号导致语法错误或命令注入。
+fn ps_single_quote_escape(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// WebRTC 媒体 UDP 程序级放行命令（用于提权 PowerShell 脚本，使用单引号防止 `$`/反引号展开）。
+fn webrtc_udp_rule_ps_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let escaped = ps_single_quote_escape(&exe.display().to_string());
+    Some(format!(
+        "& netsh advfirewall firewall add rule 'name={FW_RULE_WEBRTC_UDP}' 'dir=in' 'action=allow' 'protocol=UDP' 'program={escaped}' 'profile=any' | Out-Null"
     ))
 }
 
@@ -593,9 +607,9 @@ fn firewall_rule_exists(name: &str) -> Option<bool> {
     Some(text.contains(name))
 }
 
-/// 构造手动放行命令（UAC 不可用或自动放行失败时给用户复制执行）。
+/// 构造手动放行命令（纯 CMD/netsh 兼容命令，UAC 不可用或自动放行失败时给用户复制执行）。
 fn manual_firewall_commands(web_port: u16) -> String {
-    let webrtc = webrtc_udp_rule_command().unwrap_or_default();
+    let webrtc = webrtc_udp_rule_command_raw().unwrap_or_default();
     format!(
         "netsh advfirewall firewall add rule name=\"{FW_RULE_VBAN_UDP}\" dir=in action=allow protocol=UDP localport={VBAN_SERVICE_PORT} profile=any remoteip=localsubnet && netsh advfirewall firewall add rule name=\"{FW_RULE_WEB_TCP}\" dir=in action=allow protocol=TCP localport={web_port} profile=any remoteip=localsubnet{}",
         if webrtc.is_empty() {
@@ -625,7 +639,7 @@ fn firewall_result(
     } else if vban_rule_exists && web_rule_exists && !webrtc_rule_exists {
         format!(
             "VBAN 与 Web 控制台已放行，但网页端监听的 WebRTC UDP 未放行（手机监听会无声）。请点「一键放行」或在管理员终端运行：{}",
-            webrtc_udp_rule_command().unwrap_or_default()
+            webrtc_udp_rule_command_raw().unwrap_or_default()
         )
     } else if rule_exists {
         format!("防火墙规则已存在，但 UDP {VBAN_SERVICE_PORT} 端口当前被占用。")
@@ -670,7 +684,8 @@ fn check_network_firewall(state: tauri::State<'_, Arc<AppState>>) -> FirewallChe
         }
     };
     // 1) 端口可绑定检测：尝试绑定 0.0.0.0:6980，成功表示空闲可用。
-    let port_available = std::net::UdpSocket::bind("0.0.0.0:6980").is_ok();
+    let port_available =
+        state.bridge().is_some() || std::net::UdpSocket::bind("0.0.0.0:6980").is_ok();
 
     // 2) 逐条查询规则：仅 Windows 支持；任一条查询执行失败即标记未检查。
     let (vban_rule_exists, web_rule_exists, webrtc_rule_exists, checked) = if cfg!(windows) {
@@ -717,7 +732,8 @@ fn enable_network_firewall(
             port
         }
     };
-    let port_available = std::net::UdpSocket::bind("0.0.0.0:6980").is_ok();
+    let port_available =
+        state.bridge().is_some() || std::net::UdpSocket::bind("0.0.0.0:6980").is_ok();
 
     let vban_rule_exists = firewall_rule_exists(FW_RULE_VBAN_UDP).unwrap_or(false);
     let web_rule_exists = firewall_rule_exists(FW_RULE_WEB_TCP).unwrap_or(false);
@@ -757,7 +773,7 @@ fn enable_network_firewall(
         ));
     }
     if !webrtc_rule_exists {
-        match webrtc_udp_rule_command() {
+        match webrtc_udp_rule_ps_command() {
             Some(cmd) => lines.push(cmd),
             None => {
                 log_line("enable_network_firewall: 无法定位当前可执行文件，跳过 WebRTC UDP 规则")
@@ -766,12 +782,19 @@ fn enable_network_firewall(
     }
     lines.push("exit $LASTEXITCODE".to_owned());
 
-    let script_path = std::env::temp_dir().join("loopmaster-firewall-allow.ps1");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let script_path = std::env::temp_dir().join(format!(
+        "loopmaster-firewall-allow-{}-{stamp}.ps1",
+        std::process::id()
+    ));
     std::fs::write(&script_path, lines.join("\r\n"))
         .map_err(|e| format!("写入放行脚本失败: {e}"))?;
+    let escaped_script = ps_single_quote_escape(&script_path.display().to_string());
     let command = format!(
-        "Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{}' -Verb RunAs -WindowStyle Hidden -Wait; exit $LASTEXITCODE",
-        script_path.display()
+        "$p = Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{escaped_script}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
     );
     log_line(&format!(
         "enable_network_firewall: 提权放行（vban={vban_rule_exists} web={web_rule_exists} legacy={legacy_exists}）"

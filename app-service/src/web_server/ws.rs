@@ -87,7 +87,7 @@ pub async fn ws_handler(
     State(state): State<WsState>,
     headers: HeaderMap,
 ) -> Response {
-    if !origin_matches_request(&headers) {
+    if !origin_matches_request(&headers, state.is_https) {
         return (StatusCode::FORBIDDEN, "403 Forbidden").into_response();
     }
     let require_pairing = state
@@ -550,32 +550,41 @@ fn set_cookie(credential: &str, is_https: bool) -> HeaderValue {
     .expect("Set-Cookie 头应合法")
 }
 
-/// WebSocket Origin 校验：Origin 的主机/端口必须与请求 Host 一致。
+/// WebSocket Origin 校验：Origin 的 scheme、主机名（含 IPv6）与端口必须与请求 Host 一致。
 ///
-/// 无 Origin 头（非浏览器客户端）放行；不匹配返回 false（上层 403）。
-fn origin_matches_request(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
+/// 无 Origin 头（非浏览器客户端）放行；存在但非 UTF-8 或不匹配一律返回 false（上层 403）。
+fn origin_matches_request(headers: &HeaderMap, is_https: bool) -> bool {
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
         return true;
+    };
+    let Ok(origin) = raw_origin.to_str() else {
+        return false;
     };
     let Ok(origin_uri) = origin.parse::<axum::http::Uri>() else {
         return false;
     };
+    let expected_scheme = if is_https { "https" } else { "http" };
+    if !origin_uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(expected_scheme))
+    {
+        return false;
+    }
     let Some(origin_host) = origin_uri.host() else {
         return false;
     };
-    let origin_port = origin_uri.port_u16();
-    let request_host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let (host, port) = match request_host.split_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok()),
-        None => (request_host, None),
+    let default_port = if is_https { 443 } else { 80 };
+    let origin_port = origin_uri.port_u16().unwrap_or(default_port);
+
+    let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
     };
-    host == origin_host && port == origin_port
+    let Ok(authority) = raw_host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    let port = authority.port_u16().unwrap_or(default_port);
+    host.eq_ignore_ascii_case(origin_host) && port == origin_port
 }
 
 // ---------------------------------------------------------------------------
@@ -873,17 +882,21 @@ fn timestamp_ms() -> u32 {
 /// 编码二进制 meter 帧：
 /// `0x01 | N(u8) | ts(u32 LE) | (len(u8) + id + peak(f32 LE) + rms(f32 LE)) × N`
 fn encode_meter_frame(nodes: &[(String, f32, f32)], timestamp_ms: u32) -> Vec<u8> {
-    let capacity = 6 + nodes
+    let count = nodes.len().min(255);
+    let slice = &nodes[..count];
+    let capacity = 6 + slice
         .iter()
-        .map(|(id, _, _)| 1 + id.len() + 8)
+        .map(|(id, _, _)| 1 + id.len().min(255) + 8)
         .sum::<usize>();
     let mut buf = Vec::with_capacity(capacity);
     buf.push(0x01);
-    buf.push(nodes.len().min(255) as u8);
+    buf.push(count as u8);
     buf.extend_from_slice(&timestamp_ms.to_le_bytes());
-    for (id, peak_db, rms_db) in nodes {
-        buf.push(id.len().min(255) as u8);
-        buf.extend_from_slice(id.as_bytes());
+    for (id, peak_db, rms_db) in slice {
+        let id_bytes = id.as_bytes();
+        let id_len = id_bytes.len().min(255);
+        buf.push(id_len as u8);
+        buf.extend_from_slice(&id_bytes[..id_len]);
         buf.extend_from_slice(&peak_db.to_le_bytes());
         buf.extend_from_slice(&rms_db.to_le_bytes());
     }

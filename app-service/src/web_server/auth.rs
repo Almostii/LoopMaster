@@ -301,14 +301,12 @@ impl AuthState {
     // /ws 连接吊销
     // ------------------------------------------------------------------
 
-    /// 注册一条 /ws 连接的关闭通知（设备凭证已被验证后）。
+    /// 注册一条 /ws 连接的关闭通知（设备凭证已被验证后）；同时顺带清理已关闭连接防泄漏。
     pub fn register_connection(&self, device_id: &str, close: tokio::sync::mpsc::Sender<()>) {
-        self.connections
-            .lock()
-            .expect("连接表锁未中毒")
-            .entry(device_id.to_owned())
-            .or_default()
-            .push(close);
+        let mut map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let list = map.entry(device_id.to_owned()).or_default();
+        list.retain(|tx| !tx.is_closed());
+        list.push(close);
     }
 
     fn revoke_connections(&self, device_id: &str) {
@@ -446,9 +444,8 @@ pub fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<Str
 impl RateLimit {
     fn prune(&mut self, now: i64) {
         self.failures.retain(|_, timestamps| {
-            timestamps
-                .last()
-                .is_some_and(|t| now - *t <= RATE_WINDOW_SECS)
+            timestamps.retain(|t| now - *t <= RATE_WINDOW_SECS);
+            !timestamps.is_empty()
         });
     }
 

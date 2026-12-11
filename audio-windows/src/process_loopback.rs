@@ -435,6 +435,24 @@ where
                 endpoint_id: source.endpoint_id.clone(),
             });
         }
+        // RAII 守卫：即使回调 panic 或提前返回也能释放 WASAPI 捕获缓冲区锁。
+        struct ReleaseGuard<'a> {
+            client: &'a windows::Win32::Media::Audio::IAudioCaptureClient,
+            frames: u32,
+            released: bool,
+        }
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.released {
+                    let _ = unsafe { self.client.ReleaseBuffer(self.frames) };
+                }
+            }
+        }
+        let mut release_guard = ReleaseGuard {
+            client: &source.capture_client,
+            frames,
+            released: false,
+        };
         let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
         let packet = CapturePacket {
             frames,
@@ -445,20 +463,36 @@ where
         if silent {
             on_packet(packet, None);
         } else if data.is_null() {
-            let _ = unsafe { source.capture_client.ReleaseBuffer(frames) };
             return Err(WindowsAudioError::CaptureState {
                 reason: "Process Loopback 非静音 packet 返回空指针",
                 endpoint_id: source.endpoint_id.clone(),
             });
         } else {
-            let samples = unsafe {
-                std::slice::from_raw_parts(
-                    data.cast::<f32>(),
-                    frames as usize * source.format.channels as usize,
-                )
-            };
-            on_packet(packet, Some(samples));
+            // 先按字节切片读取再逐 4 字节解码为 f32：WASAPI GetBuffer 不保证 4 字节对齐，
+            // 直接 cast::<f32>() 构造 slice 会触发未对齐 UB。
+            let sample_count = (frames as usize)
+                .checked_mul(source.format.channels as usize)
+                .ok_or_else(|| WindowsAudioError::CaptureState {
+                    reason: "Process Loopback 样本数乘法溢出",
+                    endpoint_id: source.endpoint_id.clone(),
+                })?;
+            let byte_len = sample_count
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| WindowsAudioError::CaptureState {
+                    reason: "Process Loopback 字节长度溢出",
+                    endpoint_id: source.endpoint_id.clone(),
+                })?;
+            // 指针来自 IAudioCaptureClient::GetBuffer，生命周期至 ReleaseBuffer 为止。
+            let raw_bytes = unsafe { std::slice::from_raw_parts(data, byte_len) };
+            let samples: Vec<f32> = raw_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            on_packet(packet, Some(&samples));
         }
+        release_guard.released = true;
         unsafe { source.capture_client.ReleaseBuffer(frames) }.map_err(|error| {
             hresult_error(
                 "IAudioCaptureClient::ReleaseBuffer(ProcessLoopback)",

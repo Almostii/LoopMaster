@@ -48,17 +48,16 @@ pub struct ClockDriftCompensator {
 impl ClockDriftCompensator {
     /// 创建控制器；`target_fill` 为期望水位（帧数，> 0）。
     pub fn new(target_fill: f64) -> Self {
-        Self {
+        Self::with_parameters(
             target_fill,
-            kp: defaults::KP,
-            ki_per_second: defaults::KI_PER_SECOND,
-            integral_limit_seconds: defaults::INTEGRAL_LIMIT_SECONDS,
-            max_ratio_offset: defaults::MAX_RATIO_OFFSET,
-            integral_seconds: 0.0,
-        }
+            defaults::KP,
+            defaults::KI_PER_SECOND,
+            defaults::INTEGRAL_LIMIT_SECONDS,
+            defaults::MAX_RATIO_OFFSET,
+        )
     }
 
-    /// 创建控制器并覆盖全部参数（用于真机调参）。
+    /// 创建控制器并覆盖全部参数（用于真机调参；对非有限或负数限幅做安全消毒防止 panic）。
     pub fn with_parameters(
         target_fill: f64,
         kp: f64,
@@ -66,6 +65,27 @@ impl ClockDriftCompensator {
         integral_limit_seconds: f64,
         max_ratio_offset: f64,
     ) -> Self {
+        let target_fill = if target_fill.is_finite() {
+            target_fill.max(1.0)
+        } else {
+            1.0
+        };
+        let kp = if kp.is_finite() { kp } else { defaults::KP };
+        let ki_per_second = if ki_per_second.is_finite() {
+            ki_per_second
+        } else {
+            defaults::KI_PER_SECOND
+        };
+        let integral_limit_seconds = if integral_limit_seconds.is_finite() {
+            integral_limit_seconds.max(0.0)
+        } else {
+            defaults::INTEGRAL_LIMIT_SECONDS
+        };
+        let max_ratio_offset = if max_ratio_offset.is_finite() {
+            max_ratio_offset.max(0.0)
+        } else {
+            defaults::MAX_RATIO_OFFSET
+        };
         Self {
             target_fill,
             kp,
@@ -92,6 +112,9 @@ impl ClockDriftCompensator {
     /// - 积分项用 `dt_seconds` 累积并限幅；
     /// - 输出夹在 `[1.0 - max_ratio_offset, 1.0 + max_ratio_offset]`。
     pub fn update(&mut self, current_fill: usize, dt_seconds: f64) -> f64 {
+        if !dt_seconds.is_finite() || dt_seconds < 0.0 {
+            return 1.0;
+        }
         let target = self.target_fill.max(1.0);
         let error = (current_fill as f64 - target) / target;
         self.integral_seconds = (self.integral_seconds + error * dt_seconds)

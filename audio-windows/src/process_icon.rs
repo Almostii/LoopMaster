@@ -6,12 +6,14 @@
 //! 编码依赖。
 
 use std::ptr;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HGLOBAL, MAX_PATH};
 use windows::Win32::Graphics::GdiPlus::{
-    GdipCreateBitmapFromHICON, GdipDisposeImage, GdipSaveImageToStream, GdiplusShutdown,
-    GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, GpBitmap, GpImage, Status,
+    GdipCreateBitmapFromHICON, GdipDisposeImage, GdipSaveImageToStream, GdiplusStartup,
+    GdiplusStartupInput, GdiplusStartupOutput, GpBitmap, GpImage, Status,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -19,7 +21,44 @@ use windows::Win32::UI::Shell::{
     ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SHELLICONSIZE,
     SHGFI_USEFILEATTRIBUTES,
 };
-use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+/// 进程级 GDI+ 初始化：避免多线程并发提取图标时反复启停全局 GDI+ 状态导致崩溃。
+#[cfg(windows)]
+static GDIPLUS_READY: OnceLock<bool> = OnceLock::new();
+
+#[cfg(windows)]
+fn ensure_gdiplus_initialized() -> bool {
+    *GDIPLUS_READY.get_or_init(|| {
+        let mut gdiplus_token: usize = 0;
+        let startup_input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: false.into(),
+            SuppressExternalCodecs: false.into(),
+        };
+        let status = unsafe {
+            GdiplusStartup(
+                &mut gdiplus_token,
+                &startup_input,
+                ptr::null_mut::<GdiplusStartupOutput>(),
+            )
+        };
+        status == Status(0)
+    })
+}
+
+#[cfg(windows)]
+struct HiconGuard(HICON);
+
+#[cfg(windows)]
+impl Drop for HiconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
 
 /// PNG 编码器 CLSID：{557CF406-1A04-11D3-9A73-0000F81EF32E}
 const PNG_ENCODER_CLSID: windows::core::GUID =
@@ -50,55 +89,30 @@ fn extract_icon_base64(_path: &str) -> Option<String> {
 #[cfg(windows)]
 fn extract_icon_base64(path: &str) -> Option<String> {
     // 优先从可执行文件本身取第一个图标，失败再回退到 SHGetFileInfo（按扩展名取文件类型图标）。
-    let hicon = extract_first_icon_from_exe(path).or_else(|| extract_shell_icon(path))?;
-
-    let mut gdiplus_token: usize = 0;
-    let startup_input = GdiplusStartupInput {
-        GdiplusVersion: 1,
-        DebugEventCallback: 0,
-        SuppressBackgroundThread: false.into(),
-        SuppressExternalCodecs: false.into(),
-    };
-    let startup = unsafe {
-        GdiplusStartup(
-            &mut gdiplus_token,
-            &startup_input,
-            ptr::null_mut::<GdiplusStartupOutput>(),
-        )
-    };
-    if startup != Status(0) {
-        let _ = unsafe { DestroyIcon(hicon) };
+    let hicon = HiconGuard(extract_first_icon_from_exe(path).or_else(|| extract_shell_icon(path))?);
+    if !ensure_gdiplus_initialized() {
         return None;
     }
 
-    let result = (|| -> Option<String> {
-        let mut bitmap: *mut GpBitmap = ptr::null_mut();
-        let status = unsafe { GdipCreateBitmapFromHICON(hicon, &mut bitmap) };
-        if status != Status(0) || bitmap.is_null() {
-            return None;
-        }
-        let image = GdipImageGuard(bitmap.cast());
-        // delete_on_release=true：IStream 释放时同时释放内部 HGLOBAL。
-        let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.ok()?;
-        let status =
-            unsafe { GdipSaveImageToStream(image.0, &stream, &PNG_ENCODER_CLSID, ptr::null()) };
-        if status != Status(0) {
-            return None;
-        }
-        let bytes = read_stream_to_end(&stream)?;
-        if bytes.is_empty() {
-            return None;
-        }
-        let b64 = base64_encode(&bytes);
-        Some(format!("data:image/png;base64,{b64}"))
-    })();
-
-    unsafe {
-        GdiplusShutdown(gdiplus_token);
-        let _ = DestroyIcon(hicon);
+    let mut bitmap: *mut GpBitmap = ptr::null_mut();
+    let status = unsafe { GdipCreateBitmapFromHICON(hicon.0, &mut bitmap) };
+    if status != Status(0) || bitmap.is_null() {
+        return None;
     }
-
-    result
+    let image = GdipImageGuard(bitmap.cast());
+    // delete_on_release=true：IStream 释放时同时释放内部 HGLOBAL。
+    let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.ok()?;
+    let status =
+        unsafe { GdipSaveImageToStream(image.0, &stream, &PNG_ENCODER_CLSID, ptr::null()) };
+    if status != Status(0) {
+        return None;
+    }
+    let bytes = read_stream_to_end(&stream)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let b64 = base64_encode(&bytes);
+    Some(format!("data:image/png;base64,{b64}"))
 }
 
 #[cfg(windows)]

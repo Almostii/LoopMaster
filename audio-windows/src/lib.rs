@@ -679,6 +679,7 @@ impl WindowsAudioBackend {
             Ok(Self {
                 _com: ComGuard {
                     should_uninitialize: hresult == 0 || hresult == 1,
+                    _not_send_sync: std::marker::PhantomData,
                 },
             })
         }
@@ -997,6 +998,7 @@ fn open_render_sink(
     }
     let com = ComGuard {
         should_uninitialize: com_hresult == 0 || com_hresult == 1,
+        _not_send_sync: std::marker::PhantomData,
     };
 
     if block_frames == 0 || block_frames > u32::MAX as usize {
@@ -1337,6 +1339,7 @@ fn open_capture_source(endpoint_id: &EndpointId) -> Result<WasapiCaptureSource, 
     }
     let com = ComGuard {
         should_uninitialize: com_hresult == 0 || com_hresult == 1,
+        _not_send_sync: std::marker::PhantomData,
     };
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|error| {
@@ -1489,6 +1492,7 @@ fn open_device_loopback_source(
     }
     let com = ComGuard {
         should_uninitialize: com_hresult == 0 || com_hresult == 1,
+        _not_send_sync: std::marker::PhantomData,
     };
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|error| {
@@ -1781,6 +1785,8 @@ where
 #[cfg(windows)]
 struct ComGuard {
     should_uninitialize: bool,
+    /// COM apartment 绑定于创建线程：显式 `!Send + !Sync` 防止跨线程 Drop 破坏引用计数。
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 #[cfg(windows)]
 impl Drop for ComGuard {

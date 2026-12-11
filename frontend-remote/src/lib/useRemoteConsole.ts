@@ -109,11 +109,21 @@ export function useRemoteConsole(): RemoteConsole {
   const busRef = useRef<string | null>(null);
   const monitorActiveRef = useRef(false);
   const remoteSetRef = useRef(false);
-  const pendingAnswerRef = useRef<string | null>(null);
+  const pendingAnswerRef = useRef<{ peerId: number; sdp: string } | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const sessionGenRef = useRef(0);
   const statsTimerRef = useRef<number | undefined>(undefined);
   const concealedRef = useRef<number | null>(null);
   const degradedStreakRef = useRef(0);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+
+  const clearPendingRequests = useCallback((code: string, message: string) => {
+    for (const [, req] of pendingRef.current) {
+      window.clearTimeout(req.timer);
+      req.reject({ code, message });
+    }
+    pendingRef.current.clear();
+  }, []);
 
   const setMonStatus = useCallback((next: MonitorStatus) => {
     setMonitorStatus(next);
@@ -185,56 +195,87 @@ export function useRemoteConsole(): RemoteConsole {
     }
   }, []);
 
-  /** 应用 answer（含 answer 先于 ack 到达的乱序缓存）。 */
-  const applyAnswer = useCallback(async (sdp: string) => {
-    const pc = pcRef.current;
-    if (!pc) {
-      pendingAnswerRef.current = sdp;
-      return;
-    }
-    if (remoteSetRef.current) return;
-    remoteSetRef.current = true;
-    await pc.setRemoteDescription({ type: "answer", sdp });
-    pendingAnswerRef.current = null;
-    // iOS：手势链可能已断，需再次尝试 play()（失败静默，stats 巡检兜底）。
-    const audio = ensureAudio();
-    audio.play().catch(() => undefined);
-  }, [ensureAudio]);
-
-  const startStats = useCallback(() => {
-    if (statsTimerRef.current !== undefined) return;
-    concealedRef.current = null;
-    degradedStreakRef.current = 0;
-    statsTimerRef.current = window.setInterval(async () => {
-      const pc = pcRef.current;
-      if (!pc) return;
+  /** 刷新在 setRemoteDescription 前到达并缓存的服务端 ICE 候选。 */
+  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
+    const queued = pendingIceRef.current;
+    if (queued.length === 0) return;
+    pendingIceRef.current = [];
+    for (const candidate of queued) {
       try {
-        const report = await pc.getStats();
-        let concealed: number | null = null;
-        let packets = 0;
-        report.forEach((entry) => {
-          if (entry.type === "inbound-rtp" && (entry.kind === "audio" || entry.mediaType === "audio")) {
-            concealed = entry.concealedSamples ?? 0;
-            packets = entry.packetsReceived ?? 0;
-          }
-        });
-        setPhonePackets(packets);
-        setMonitorPaused(audioRef.current?.paused ?? false);
-        if (concealed != null) {
-          if (concealedRef.current != null && concealed > concealedRef.current) {
-            degradedStreakRef.current += 1;
-          } else {
-            degradedStreakRef.current = 0;
-          }
-          concealedRef.current = concealed;
-          // S3-6：连续超阈值标记 degraded，不自动切诊断通道。
-          setMonStatus(degradedStreakRef.current >= DEGRADED_STREAK ? "degraded" : "playing");
-        }
+        await pc.addIceCandidate(candidate);
       } catch {
-        // 连接可能已关闭，忽略本次采样。
+        // 单个候选失败忽略，不影响其他候选
       }
-    }, MONITOR_STATS_INTERVAL_MS);
-  }, [setMonStatus]);
+    }
+  }, []);
+
+  /** 应用 answer（校验 peer_id，含 answer 先于 localDescription/ack 到达的乱序缓存）。 */
+  const applyAnswer = useCallback(
+    async (peerId: number, sdp: string) => {
+      if (peerIdRef.current !== null && peerId !== peerIdRef.current) {
+        return;
+      }
+      const pc = pcRef.current;
+      if (!pc || pc.signalingState !== "have-local-offer") {
+        pendingAnswerRef.current = { peerId, sdp };
+        return;
+      }
+      if (remoteSetRef.current) return;
+      remoteSetRef.current = true;
+      pendingAnswerRef.current = null;
+      try {
+        await pc.setRemoteDescription({ type: "answer", sdp });
+        await flushPendingIce(pc);
+        // iOS：手势链可能已断，需再次尝试 play()（失败静默，stats 巡检兜底）。
+        const audio = ensureAudio();
+        audio.play().catch(() => undefined);
+      } catch {
+        remoteSetRef.current = false;
+      }
+    },
+    [ensureAudio, flushPendingIce],
+  );
+
+  const startStats = useCallback(
+    (gen: number) => {
+      if (statsTimerRef.current !== undefined) return;
+      concealedRef.current = null;
+      degradedStreakRef.current = 0;
+      statsTimerRef.current = window.setInterval(async () => {
+        if (sessionGenRef.current !== gen) return;
+        const pc = pcRef.current;
+        if (!pc) return;
+        try {
+          const report = await pc.getStats();
+          if (sessionGenRef.current !== gen) return;
+          let concealed: number | null = null;
+          let packets = 0;
+          report.forEach((entry) => {
+            if (entry.type === "inbound-rtp" && (entry.kind === "audio" || entry.mediaType === "audio")) {
+              concealed = entry.concealedSamples ?? 0;
+              packets = entry.packetsReceived ?? 0;
+            }
+          });
+          setPhonePackets(packets);
+          setMonitorPaused(audioRef.current?.paused ?? false);
+          // 仅在连接已连通且确实收到音频包时评估 playing/degraded，绝不覆盖 failed 状态。
+          if (pc.connectionState === "connected" && packets > 0 && concealed != null) {
+            if (concealedRef.current != null && concealed > concealedRef.current) {
+              degradedStreakRef.current += 1;
+            } else {
+              degradedStreakRef.current = 0;
+            }
+            concealedRef.current = concealed;
+            // S3-6：连续超阈值标记 degraded，不自动切诊断通道。
+            setMonStatus(degradedStreakRef.current >= DEGRADED_STREAK ? "degraded" : "playing");
+          }
+        } catch {
+          // 连接可能已关闭，忽略本次采样。
+        }
+      }, MONITOR_STATS_INTERVAL_MS);
+    },
+    [setMonStatus],
+  );
 
   const stopStats = useCallback(() => {
     if (statsTimerRef.current !== undefined) {
@@ -245,9 +286,11 @@ export function useRemoteConsole(): RemoteConsole {
 
   /** 关闭本地 PeerConnection 与媒体元素（保留 bus 选择以便自动恢复）。 */
   const teardownPeer = useCallback(() => {
+    sessionGenRef.current += 1;
     stopStats();
     remoteSetRef.current = false;
     pendingAnswerRef.current = null;
+    pendingIceRef.current = [];
     peerIdRef.current = null;
     if (pcRef.current) {
       try {
@@ -258,20 +301,33 @@ export function useRemoteConsole(): RemoteConsole {
       pcRef.current = null;
     }
     if (audioRef.current) {
+      try {
+        audioRef.current.pause();
+      } catch {
+        // 忽略暂停异常
+      }
       audioRef.current.srcObject = null;
     }
+    setMonitorPaused(false);
+    setPhonePackets(0);
+    delete (window as unknown as Record<string, unknown>).__monitor;
     releaseWakeLock();
   }, [releaseWakeLock, stopStats]);
 
-  /** 建立监听会话（monitor_start → offer → answer）。 */
+  /** 建立监听会话（monitor_start → offer → answer）；通过 sessionGenRef 防并发与停止竞态。 */
   const establish = useCallback(
     async (busId: string) => {
+      teardownPeer();
+      const gen = sessionGenRef.current;
+      const isStale = () => !aliveRef.current || sessionGenRef.current !== gen;
       setMonStatus("connecting");
+      let localPc: RTCPeerConnection | null = null;
       try {
         const ack = await signal("monitor_start", {
           bus_id: busId,
           client_request_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         });
+        if (isStale()) return;
         const peerId = ack.peer_id;
         if (peerId == null) {
           throw { code: "monitor_internal", message: "monitor_start 响应缺少 peer_id" };
@@ -279,27 +335,31 @@ export function useRemoteConsole(): RemoteConsole {
         peerIdRef.current = peerId;
 
         const pc = new RTCPeerConnection({ iceServers: [] }); // 仅 host candidates
+        localPc = pc;
         pcRef.current = pc;
         remoteSetRef.current = false;
         pc.addTransceiver("audio", { direction: "recvonly" });
-        pc.ontrack = ({ streams }) => {
+        pc.ontrack = ({ track, streams }) => {
+          if (isStale()) return;
           const audio = ensureAudio();
-          audio.srcObject = streams[0];
+          audio.srcObject = streams[0] ?? new MediaStream([track]);
           audio.play().catch(() => undefined);
           // 只有媒体轨真正到达才报"监听中"（协商成功 ≠ 链路连通）。
           setMonStatus("playing");
         };
         pc.onconnectionstatechange = () => {
+          if (isStale()) return;
           if (pc.connectionState === "failed") {
             setMonitorError("音频链路连接失败（检查防火墙对 UDP 的放行）");
             setMonStatus("failed");
           }
         };
         pc.onicecandidate = ({ candidate }) => {
-          if (candidate && peerIdRef.current != null) {
+          if (isStale()) return;
+          if (candidate && peerIdRef.current === peerId) {
             sendRaw(
               controlMessage(++seqRef.current, "webrtc_ice_candidate", {
-                peer_id: peerIdRef.current,
+                peer_id: peerId,
                 candidate: candidate.toJSON(),
               }),
             );
@@ -307,29 +367,37 @@ export function useRemoteConsole(): RemoteConsole {
         };
 
         const offer = await pc.createOffer();
+        if (isStale()) {
+          pc.close();
+          return;
+        }
         // SDP 改写（关键）：Chrome 的 Opus 解码器按「本地 offer」的 fmtp 配置
         // 声道数，无视 answer 里的 stereo=1。浏览器 offer 默认不带 stereo，
         // 不改写则远端立体声流会被解码成单声道。
         const sdpWithStereo = forceStereoOpus(offer.sdp ?? "");
         await pc.setLocalDescription({ type: "offer", sdp: sdpWithStereo });
-        // answer 事件可能在 ack 之前到达（服务端写端双通道），
-        // applyAnswer 会把 SDP 缓存到 pendingAnswerRef。
-        if (pendingAnswerRef.current) {
+        if (isStale()) {
+          pc.close();
+          return;
+        }
+        if (pendingAnswerRef.current && pendingAnswerRef.current.peerId === peerId) {
           const cached = pendingAnswerRef.current;
           pendingAnswerRef.current = null;
-          remoteSetRef.current = true;
-          await pc.setRemoteDescription({ type: "answer", sdp: cached });
+          await applyAnswer(cached.peerId, cached.sdp);
         }
         const localSdp = pc.localDescription?.sdp ?? sdpWithStereo;
         await signal("webrtc_offer", { peer_id: peerId, sdp: localSdp });
-        if (!remoteSetRef.current && pendingAnswerRef.current) {
+        if (isStale()) {
+          pc.close();
+          return;
+        }
+        if (!remoteSetRef.current && pendingAnswerRef.current?.peerId === peerId) {
           const cached = pendingAnswerRef.current;
           pendingAnswerRef.current = null;
-          remoteSetRef.current = true;
-          await pc.setRemoteDescription({ type: "answer", sdp: cached });
+          await applyAnswer(cached.peerId, cached.sdp);
         }
         monitorActiveRef.current = true;
-        startStats();
+        startStats(gen);
         // 诊断挂钩：供自动化测试读取 PC 与音频元素（不影响正常功能）
         (window as unknown as Record<string, unknown>).__monitor = {
           pc,
@@ -337,6 +405,14 @@ export function useRemoteConsole(): RemoteConsole {
         };
         await acquireWakeLock();
       } catch (err) {
+        if (isStale()) {
+          try {
+            localPc?.close();
+          } catch {
+            // 忽略关闭异常
+          }
+          return;
+        }
         const { code, message } = err as { code?: string; message?: string };
         teardownPeer();
         if (code === "permission_required") {
@@ -347,7 +423,16 @@ export function useRemoteConsole(): RemoteConsole {
         }
       }
     },
-    [acquireWakeLock, ensureAudio, sendRaw, setMonStatus, signal, startStats, teardownPeer],
+    [
+      acquireWakeLock,
+      applyAnswer,
+      ensureAudio,
+      sendRaw,
+      setMonStatus,
+      signal,
+      startStats,
+      teardownPeer,
+    ],
   );
 
   /** 停止监听：通知服务端并回收本地资源。 */
@@ -377,13 +462,19 @@ export function useRemoteConsole(): RemoteConsole {
 
     const connect = () => {
       if (!aliveRef.current) return;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
       setStatus(attempt === 0 ? "connecting" : "reconnecting");
       const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${wsProto}//${location.host}/ws`);
-      ws.binaryType = "arraybuffer";
-      wsRef.current = ws;
+      const socket = new WebSocket(`${wsProto}//${location.host}/ws`);
+      socket.binaryType = "arraybuffer";
+      ws = socket;
+      wsRef.current = socket;
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (wsRef.current !== socket) return;
         attempt = 0;
         lastMessageAtRef.current = performance.now();
         setStatus("connected");
@@ -393,7 +484,8 @@ export function useRemoteConsole(): RemoteConsole {
           void establish(busRef.current);
         }
       };
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (wsRef.current !== socket) return;
         lastMessageAtRef.current = performance.now();
         if (event.data instanceof ArrayBuffer) {
           const entries = parseMeterFrame(event.data);
@@ -421,13 +513,20 @@ export function useRemoteConsole(): RemoteConsole {
                 void stopMonitorInternal();
               }
             } else if (message.event === "webrtc_answer") {
-              const data = (message as unknown as { data: { sdp: string } }).data;
-              void applyAnswer(data.sdp);
+              const data = (message as unknown as { data: { peer_id: number; sdp: string } }).data;
+              void applyAnswer(data.peer_id, data.sdp);
             } else if (message.event === "webrtc_ice_candidate") {
               const data = (
-                message as unknown as { data: { candidate: RTCIceCandidateInit } }
+                message as unknown as { data: { peer_id: number; candidate: RTCIceCandidateInit } }
               ).data;
-              pcRef.current?.addIceCandidate(data.candidate).catch(() => undefined);
+              if (peerIdRef.current !== null && data.peer_id !== peerIdRef.current) {
+                return;
+              }
+              if (remoteSetRef.current && pcRef.current) {
+                pcRef.current.addIceCandidate(data.candidate).catch(() => undefined);
+              } else {
+                pendingIceRef.current.push(data.candidate);
+              }
             } else if (typeof message.seq === "number") {
               const seq = message.seq as number;
               const pending = pendingRef.current.get(seq);
@@ -450,8 +549,19 @@ export function useRemoteConsole(): RemoteConsole {
           }
         }
       };
-      ws.onclose = () => {
+      socket.onclose = (event) => {
+        if (wsRef.current !== socket) return;
+        wsRef.current = null;
+        clearPendingRequests("disconnected", "控制连接已断开");
         if (!aliveRef.current) return;
+        // 4001 表示设备已被桌面端吊销/忘记：停止无意义重连。
+        if (event.code === 4001) {
+          teardownPeer();
+          monitorActiveRef.current = false;
+          setStatus("disconnected");
+          setMonStatus("permission_required");
+          return;
+        }
         setStatus("reconnecting");
         // 监听会话随服务端连接回收，标记重连等待 onopen 自动恢复。
         if (monitorActiveRef.current) {
@@ -462,10 +572,11 @@ export function useRemoteConsole(): RemoteConsole {
         attempt += 1;
         reconnectTimer = window.setTimeout(connect, delay);
       };
-      ws.onerror = () => {
+      socket.onerror = () => {
+        if (wsRef.current !== socket) return;
         // onerror 后必然 onclose，由 onclose 负责重连。
         try {
-          ws?.close();
+          socket.close();
         } catch {
           // 忽略关闭异常
         }
@@ -508,12 +619,15 @@ export function useRemoteConsole(): RemoteConsole {
       aliveRef.current = false;
       window.clearInterval(heartbeat);
       document.removeEventListener("visibilitychange", onVisibility);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      clearPendingRequests("unmounted", "组件已卸载");
       teardownPeer();
       monitorActiveRef.current = false;
       busRef.current = null;
+      const current = wsRef.current ?? ws;
+      wsRef.current = null;
       try {
-        ws?.close();
+        current?.close();
       } catch {
         // 忽略关闭异常
       }

@@ -84,6 +84,8 @@ export interface MeterEntry {
   rms_db: number;
 }
 
+const TEXT_DECODER = new TextDecoder();
+
 /**
  * 解析二进制 meter 帧（帧类型 0x01）：
  * `0x01 | N(u8) | ts(u32 LE) | (len(u8) | id | peak dBFS f32 LE | rms dBFS f32 LE) × N`
@@ -98,12 +100,14 @@ export function parseMeterFrame(buffer: ArrayBuffer): MeterEntry[] {
     if (offset + 1 > view.byteLength) break;
     const len = view.getUint8(offset++);
     if (offset + len + 8 > view.byteLength) break;
-    const id = new TextDecoder().decode(new Uint8Array(buffer, offset, len));
+    const id = TEXT_DECODER.decode(new Uint8Array(buffer, offset, len));
     offset += len;
-    const peak_db = view.getFloat32(offset, true);
+    const rawPeak = view.getFloat32(offset, true);
     offset += 4;
-    const rms_db = view.getFloat32(offset, true);
+    const rawRms = view.getFloat32(offset, true);
     offset += 4;
+    const peak_db = Number.isFinite(rawPeak) ? rawPeak : -120;
+    const rms_db = Number.isFinite(rawRms) ? rawRms : -120;
     entries.push({ id, peak_db, rms_db });
   }
   return entries;

@@ -361,63 +361,94 @@ impl MonitorService {
         };
 
         let (gather_tx, mut gather_rx) = channel::<()>(1);
-        let pc = build_peer_connection(ice_tx, gather_tx)
-            .await
-            .map_err(|e| MonitorError::Internal(format!("创建 PeerConnection 失败: {e}")))?;
-        let ssrc: u32 = rand::rng().random();
-        let track = Arc::new(
-            TrackLocalStaticSample::new(MediaStreamTrack::new(
-                "loopmaster-monitor".to_owned(),
-                "loopmaster-audio".to_owned(),
-                "loopmaster-audio".to_owned(),
-                RtpCodecKind::Audio,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(ssrc),
+        let pc = match build_peer_connection(ice_tx, gather_tx).await {
+            Ok(pc) => pc,
+            Err(e) => {
+                // 创建 PC 失败：移除残留 peer 槽位，避免永久占用 MAX_MONITOR_PEERS 名额。
+                self.lock().peers.remove(&peer_id);
+                return Err(MonitorError::Internal(format!(
+                    "创建 PeerConnection 失败: {e}"
+                )));
+            }
+        };
+
+        let negotiate = async {
+            let ssrc: u32 = rand::rng().random();
+            let track = Arc::new(
+                TrackLocalStaticSample::new(MediaStreamTrack::new(
+                    "loopmaster-monitor".to_owned(),
+                    "loopmaster-audio".to_owned(),
+                    "loopmaster-audio".to_owned(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(ssrc),
+                            ..Default::default()
+                        },
+                        codec: opus_codec(),
                         ..Default::default()
-                    },
-                    codec: opus_codec(),
-                    ..Default::default()
-                }],
-            ))
-            .map_err(|e| MonitorError::Internal(format!("创建音轨失败: {e}")))?,
-        );
-        let track_dyn: Arc<dyn TrackLocal> = track.clone();
-        pc.add_track(track_dyn)
-            .await
-            .map_err(|e| MonitorError::Internal(format!("add_track 失败: {e}")))?;
+                    }],
+                ))
+                .map_err(|e| MonitorError::Internal(format!("创建音轨失败: {e}")))?,
+            );
+            let track_dyn: Arc<dyn TrackLocal> = track.clone();
+            pc.add_track(track_dyn)
+                .await
+                .map_err(|e| MonitorError::Internal(format!("add_track 失败: {e}")))?;
 
-        let offer = RTCSessionDescription::offer(offer_sdp)
-            .map_err(|e| MonitorError::Internal(format!("offer SDP 无效: {e}")))?;
-        pc.set_remote_description(offer)
-            .await
-            .map_err(|e| MonitorError::Internal(format!("set_remote_description 失败: {e}")))?;
-        let answer = pc
-            .create_answer(None)
-            .await
-            .map_err(|e| MonitorError::Internal(format!("create_answer 失败: {e}")))?;
-        pc.set_local_description(answer)
-            .await
-            .map_err(|e| MonitorError::Internal(format!("set_local_description 失败: {e}")))?;
-        // 非 trickle：等 gathering 完成让 answer 携带全部 host 候选。
-        // 超时则用当前 SDP（浏览器仍可经 trickle 收到后续候选）。
-        let _ = tokio::time::timeout(GATHER_TIMEOUT, gather_rx.recv()).await;
-        let local = pc
-            .local_description()
-            .await
-            .ok_or_else(|| MonitorError::Internal("local description 缺失".into()))?;
+            let offer = RTCSessionDescription::offer(offer_sdp)
+                .map_err(|e| MonitorError::Internal(format!("offer SDP 无效: {e}")))?;
+            pc.set_remote_description(offer)
+                .await
+                .map_err(|e| MonitorError::Internal(format!("set_remote_description 失败: {e}")))?;
+            let answer = pc
+                .create_answer(None)
+                .await
+                .map_err(|e| MonitorError::Internal(format!("create_answer 失败: {e}")))?;
+            pc.set_local_description(answer)
+                .await
+                .map_err(|e| MonitorError::Internal(format!("set_local_description 失败: {e}")))?;
+            // 非 trickle：等 gathering 完成让 answer 携带全部 host 候选。
+            // 超时则用当前 SDP（浏览器仍可经 trickle 收到后续候选）。
+            let _ = tokio::time::timeout(GATHER_TIMEOUT, gather_rx.recv()).await;
+            let local = pc
+                .local_description()
+                .await
+                .ok_or_else(|| MonitorError::Internal("local description 缺失".into()))?;
+            Ok::<_, MonitorError>((track, ssrc, local.sdp))
+        }
+        .await;
 
-        {
+        let (track, ssrc, answer_sdp) = match negotiate {
+            Ok(v) => v,
+            Err(err) => {
+                // 任一协商步骤失败：显式关闭已建 PC 并清理 peer 槽位，避免泄漏 UDP socket 与并发名额。
+                let _ = pc.close().await;
+                self.lock().peers.remove(&peer_id);
+                return Err(err);
+            }
+        };
+
+        let attached = {
             let mut inner = self.lock();
-            let peer = inner
+            if let Some(peer) = inner
                 .peers
                 .get_mut(&peer_id)
                 .filter(|peer| peer.owner == owner)
-                .ok_or(MonitorError::UnknownPeer)?;
-            peer.pipeline = Some(spawn_pipeline(track, ssrc, reader, bitrate_bps));
-            peer.pc = Some(Arc::clone(&pc));
+            {
+                peer.pipeline = Some(spawn_pipeline(track, ssrc, reader, bitrate_bps));
+                peer.pc = Some(Arc::clone(&pc));
+                true
+            } else {
+                false
+            }
+        };
+        if !attached {
+            // 等待 ICE gathering 期间该 peer 已被 stop_peer / close_owner / shutdown 移除：回收刚建的 PC。
+            let _ = pc.close().await;
+            return Err(MonitorError::UnknownPeer);
         }
-        Ok(local.sdp)
+        Ok(answer_sdp)
     }
 
     /// S2-1 `webrtc_ice_candidate`：投递浏览器候选。

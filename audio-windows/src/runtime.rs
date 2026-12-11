@@ -630,18 +630,27 @@ fn topology_changed(
     next: &loopmaster_audio_core::RouteGraph,
 ) -> bool {
     previous.sources.len() != next.sources.len()
+        || previous.buses.len() != next.buses.len()
         || previous.sinks.len() != next.sinks.len()
         || previous.sources.iter().zip(&next.sources).any(|(a, b)| {
             a.id != b.id
                 || a.kind != b.kind
                 || a.endpoint_id != b.endpoint_id
                 || a.process_id != b.process_id
+                || a.stream_name != b.stream_name
         })
         || previous
-            .sinks
+            .buses
             .iter()
-            .zip(&next.sinks)
-            .any(|(a, b)| a.id != b.id || a.endpoint_id != b.endpoint_id)
+            .zip(&next.buses)
+            .any(|(a, b)| a.id != b.id)
+        || previous.sinks.iter().zip(&next.sinks).any(|(a, b)| {
+            a.id != b.id
+                || a.kind != b.kind
+                || a.endpoint_id != b.endpoint_id
+                || a.stream_name != b.stream_name
+                || a.remote_addr != b.remote_addr
+        })
 }
 
 impl Drop for AudioEngine {
@@ -683,14 +692,15 @@ fn validate_config(config: &AudioEngineConfig) -> Result<(), AudioEngineError> {
     Ok(())
 }
 
-/// 路由图中是否存在需要按端点 active 检查的普通设备捕获/回环 source。
+/// 路由图中是否存在需要按端点 active 检查的普通物理设备 source 或 sink。
 fn endpoints_need_check(graph: &RouteGraphSnapshot) -> bool {
-    graph.graph().sources.iter().any(|source| {
+    let g = graph.graph();
+    g.sources.iter().any(|source| {
         matches!(
             source.kind,
             SourceKind::DeviceCapture | SourceKind::DeviceLoopback
         )
-    })
+    }) || g.sinks.iter().any(|sink| sink.kind == SinkKind::Device)
 }
 
 /// 重连前确认图中所有 DeviceCapture/DeviceLoopback source 的 endpoint 与所有
@@ -807,11 +817,12 @@ fn supervisor_worker(
     network_handles_tx: mpsc::Sender<NetworkIoHandles>,
     monitor_tap_handles_tx: mpsc::Sender<MonitorTapHandles>,
 ) {
-    for attempt in 0..=DEFAULT_RECONNECT_ATTEMPTS {
+    let mut consecutive_attempts: usize = 0;
+    loop {
         if engine_stop.load(Ordering::Acquire) {
             break;
         }
-        if attempt > 0 {
+        if consecutive_attempts > 0 {
             counters.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
             state.store(STATE_RECONNECTING, Ordering::Release);
             thread::sleep(RECONNECT_DELAY);
@@ -819,22 +830,27 @@ fn supervisor_worker(
                 break;
             }
         }
-        let graph = graph_config.lock().expect("路由快照锁未中毒").clone();
-        if attempt > 0 && endpoints_need_check(&graph) {
+        let graph = graph_config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if consecutive_attempts > 0 && endpoints_need_check(&graph) {
             match all_endpoints_active(&graph) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+                    if consecutive_attempts >= DEFAULT_RECONNECT_ATTEMPTS {
                         mark_reconnect_exhausted(&state, &engine_stop, &error);
                         break;
                     }
+                    consecutive_attempts += 1;
                     continue;
                 }
                 Err(e) if e.is_device_failure() => {
-                    if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+                    if consecutive_attempts >= DEFAULT_RECONNECT_ATTEMPTS {
                         mark_reconnect_exhausted(&state, &engine_stop, &error);
                         break;
                     }
+                    consecutive_attempts += 1;
                     continue;
                 }
                 Err(e) => {
@@ -940,12 +956,17 @@ fn supervisor_worker(
         let _ = monitor_tap_handles_tx.send(MonitorTapHandles {
             taps: monitor_tap_handles,
         });
-        // 给三个 worker 一个有界启动窗口；设备在打开阶段失效时，
-        // session_stop 会先置位，避免把尚未建立的会话报告为 Running。
+        // 给 worker 组一个有界启动窗口；与 fail()/fail_windows() 共享 error 临界区
+        // 再复核 session_stop，消除 TOCTOU 竞态（避免把已失败的 session 覆盖回 Running）。
         thread::sleep(Duration::from_millis(50));
-        if !session_stop.load(Ordering::Acquire) {
-            *error.lock().expect("状态锁未中毒") = None;
-            state.store(STATE_RUNNING, Ordering::Release);
+        {
+            let mut err_slot = error.lock().unwrap_or_else(|p| p.into_inner());
+            if !session_stop.load(Ordering::Acquire) && !engine_stop.load(Ordering::Acquire) {
+                *err_slot = None;
+                state.store(STATE_RUNNING, Ordering::Release);
+                // 会话稳定进入 Running：清零连续重连计数，避免长时运行累计耗尽额度。
+                consecutive_attempts = 0;
+            }
         }
         while !engine_stop.load(Ordering::Acquire) && !session_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(10));
@@ -954,7 +975,7 @@ fn supervisor_worker(
         for worker in workers {
             let _ = worker.join();
         }
-        *graph_tx_slot.lock().expect("路由通道锁未中毒") = None;
+        *graph_tx_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if engine_stop.load(Ordering::Acquire) {
             break;
         }
@@ -962,8 +983,10 @@ fn supervisor_worker(
         if session_state != STATE_DEGRADED && session_state != STATE_RECONNECTING {
             break;
         }
-        if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+        consecutive_attempts += 1;
+        if consecutive_attempts > DEFAULT_RECONNECT_ATTEMPTS {
             mark_reconnect_exhausted(&state, &engine_stop, &error);
+            break;
         }
     }
 }
