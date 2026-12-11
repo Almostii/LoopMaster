@@ -556,10 +556,7 @@ async fn check_latest_release() -> Result<LatestRelease, String> {
     if latest.is_empty() {
         return Err(format!("无法从跳转地址解析版本：{url}"));
     }
-    Ok(LatestRelease {
-        latest,
-        page: url,
-    })
+    Ok(LatestRelease { latest, page: url })
 }
 
 /// 返回本机网络身份（node_id/device_name/network_enabled/web_port）。
@@ -762,7 +759,9 @@ fn enable_network_firewall(
     if !webrtc_rule_exists {
         match webrtc_udp_rule_command() {
             Some(cmd) => lines.push(cmd),
-            None => log_line("enable_network_firewall: 无法定位当前可执行文件，跳过 WebRTC UDP 规则"),
+            None => {
+                log_line("enable_network_firewall: 无法定位当前可执行文件，跳过 WebRTC UDP 规则")
+            }
         }
     }
     lines.push("exit $LASTEXITCODE".to_owned());
@@ -1383,7 +1382,7 @@ fn save_config(state: tauri::State<'_, Arc<AppState>>) -> Result<(), ServiceErro
     persist_config(&state)
 }
 
-/// 把当前编辑器草稿 + 运行期设置写入配置文件（原子写入）。
+/// 把当前编辑器草稿 + 运行期设置 + 网络配置写入配置文件（原子写入）。
 /// 供 `save_config` 命令与后台进程监控线程复用。
 fn persist_config(state: &AppState) -> Result<(), ServiceErrorBrief> {
     let mut config = AppConfig::new(state.route_snapshot());
@@ -1392,6 +1391,25 @@ fn persist_config(state: &AppState) -> Result<(), ServiceErrorBrief> {
     config.ui_state.theme = settings.theme;
     config.ui_state.start_on_boot = settings.start_on_boot;
     config.ui_state.launch_hidden = settings.launch_hidden;
+
+    // 保留磁盘已有 network 配置并以运行期权威身份/配对开关覆盖，
+    // 避免任意路由编辑或进程重绑后抹掉 node_id、network_enabled、web_port 与 require_pairing。
+    if let Ok(existing) = AppConfig::load_from(state.config_path()) {
+        config.network = existing.network;
+    }
+    let identity = state.identity().clone();
+    if !identity.node_id.is_empty() {
+        config.network.node_id = Some(identity.node_id);
+    }
+    if !identity.device_name.is_empty() {
+        config.network.device_name = Some(identity.device_name);
+    }
+    config.network.network_enabled = identity.network_enabled;
+    if identity.web_port > 0 {
+        config.network.web_port = identity.web_port;
+    }
+    config.network.require_pairing = state.require_pairing();
+
     config
         .save_to(state.config_path())
         .map_err(config_error_brief)
@@ -1810,14 +1828,38 @@ fn spawn_network_bridge(app: tauri::AppHandle, state: Arc<AppState>) {
     std::thread::Builder::new()
         .name("loopmaster-bridge-wait".into())
         .spawn(move || {
-            // 阻塞直到 supervisor 完成首次 session 并把 NetworkIoHandles 发到通道
-            // （audio-windows 的 recv_network_handles 改为阻塞 recv）。
-            log_line("bridge-wait: 等待 supervisor 发送网络句柄（阻塞 recv）...");
-            let engine = state.engine();
-            let handles = engine.as_ref().and_then(|e| e.take_network_handles());
-            drop(engine);
+            // 非阻塞短持锁轮询 supervisor 发送的 NetworkIoHandles（最多等待 10 秒）。
+            // 严禁在持有 state.engine() 互斥锁期间调用阻塞 recv()，否则一旦引擎未启动或
+            // 无句柄产出将永久锁死全部引擎命令与界面状态轮询。
+            log_line("bridge-wait: 轮询等待 supervisor 发送网络句柄...");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut handles = None;
+            while std::time::Instant::now() < deadline {
+                let (polled, still_active) = {
+                    let engine = state.engine();
+                    match engine.as_ref() {
+                        Some(e) => {
+                            let h = e.poll_network_handles();
+                            let active = !matches!(
+                                e.status().state,
+                                AudioEngineState::Stopped | AudioEngineState::Failed
+                            );
+                            (h, active)
+                        }
+                        None => (None, false),
+                    }
+                };
+                if let Some(h) = polled {
+                    handles = Some(h);
+                    break;
+                }
+                if !still_active {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             let Some(handles) = handles else {
-                log_line("bridge-wait: 失败 - 引擎未运行或 supervisor 未发送网络句柄");
+                log_line("bridge-wait: 退出 - 引擎已停止或超时未收到网络句柄");
                 return;
             };
             log_line(&format!(
@@ -2597,16 +2639,19 @@ pub fn run() {
                 .name("loopmaster-monitor-tap-pump".into())
                 .spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    let engine = pump_state.engine();
-                    let Some(engine) = engine.as_ref() else {
-                        continue;
+                    let (polled, running) = {
+                        let engine = pump_state.engine();
+                        let Some(engine) = engine.as_ref() else {
+                            continue;
+                        };
+                        (engine.poll_monitor_tap_handles(), engine.status().running)
                     };
-                    if let Some(handles) = engine.poll_monitor_tap_handles() {
+                    if let Some(handles) = polled {
                         let count = handles.taps.len();
                         pump_state.set_monitor_taps(handles.taps);
                         log_line(&format!("monitor-tap: 已注册 {count} 条 bus 监听抽头"));
                     }
-                    if !engine.status().running {
+                    if !running {
                         pump_state.clear_monitor_taps();
                     }
                 })
@@ -2969,5 +3014,33 @@ mod tests {
         )
         .is_err());
         assert_eq!(editor.draft(), &before);
+    }
+
+    #[test]
+    fn persist_config_preserves_network_config_and_pairing() {
+        let dir = std::env::temp_dir().join(format!("lm-persist-net-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+
+        let state = AppState::new(config_path.clone());
+        state.store_identity(NodeIdentityBrief {
+            node_id: "node-uuid-1234".into(),
+            device_name: "Studio-PC".into(),
+            network_enabled: true,
+            web_port: 8920,
+            addresses: vec!["192.168.1.10".into()],
+        });
+        state.set_require_pairing(true).unwrap();
+
+        persist_config(&state).unwrap();
+
+        let loaded = AppConfig::load_from(&config_path).unwrap();
+        assert_eq!(loaded.network.node_id.as_deref(), Some("node-uuid-1234"));
+        assert_eq!(loaded.network.device_name.as_deref(), Some("Studio-PC"));
+        assert!(loaded.network.network_enabled);
+        assert_eq!(loaded.network.web_port, 8920);
+        assert!(loaded.network.require_pairing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

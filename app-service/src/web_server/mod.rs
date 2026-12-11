@@ -628,7 +628,7 @@ mod tests {
             .expect("协议错误");
         assert!(first.into_text().unwrap().contains("initial_state"));
 
-        // 注入两条监听抽头（不启动真实引擎，直接写 StateHub）。
+        // 注入两条监听抽头（不启动真实引擎，直接写 StateHub），应主动推送更新后的 initial_state。
         hub.set_monitor_taps(vec![
             (
                 loopmaster_audio_core::BusId("bus_a".into()),
@@ -639,6 +639,18 @@ mod tests {
                 loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap(),
             ),
         ]);
+        let updated = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("set_monitor_taps 应触发 initial_state 重推")
+            .expect("流结束")
+            .expect("协议错误")
+            .into_text()
+            .unwrap();
+        assert!(updated.contains("initial_state"), "{updated}");
+        assert!(
+            updated.contains("bus_a") && updated.contains("bus_b"),
+            "{updated}"
+        );
 
         type TestWs = tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1472,12 +1484,14 @@ mod tests {
         let mut clients = Vec::with_capacity(CLIENT_COUNT);
         for index in 0..CLIENT_COUNT {
             let request = ws_request(&url, None, &origin);
-            let connected = tokio::time::timeout(
+            let Ok(connected) = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio_tungstenite::connect_async(request),
             )
             .await
-            .unwrap_or_else(|_| panic!("客户端 {index} connect_async 超时（5s）"));
+            else {
+                panic!("客户端 {index} connect_async 超时（5s）");
+            };
             let (mut ws, _) = connected.expect("客户端应连接成功");
             let first = ws_read_text(&mut ws, |text| text.contains("initial_state")).await;
             assert!(

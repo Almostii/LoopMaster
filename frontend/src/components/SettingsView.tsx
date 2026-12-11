@@ -51,10 +51,7 @@ export default function SettingsView({
       .catch(() => setAppVersion(""));
   }, []);
 
-  // 主题应用到根元素 data-theme，供 CSS 变量切换（后续实现深色样式）。
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", settings.theme);
-  }, [settings.theme]);
+  // 主题由 App.tsx 全局统一应用到根元素 data-theme。
 
   async function handleCheckUpdate() {
     setChecking(true);

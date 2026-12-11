@@ -378,7 +378,9 @@ export function useRemoteConsole(): RemoteConsole {
     const connect = () => {
       if (!aliveRef.current) return;
       setStatus(attempt === 0 ? "connecting" : "reconnecting");
-      ws = new WebSocket(`ws://${location.host}/ws`);
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -395,7 +397,10 @@ export function useRemoteConsole(): RemoteConsole {
         lastMessageAtRef.current = performance.now();
         if (event.data instanceof ArrayBuffer) {
           const entries = parseMeterFrame(event.data);
-          if (entries.length === 0) return;
+          if (entries.length === 0) {
+            setMeters({});
+            return;
+          }
           const next: Record<string, [number, number]> = {};
           for (const entry of entries) {
             next[entry.id] = [entry.peak_db, entry.rms_db];

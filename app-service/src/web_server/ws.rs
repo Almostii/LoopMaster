@@ -224,7 +224,8 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                     if changed.is_err() {
                         break;
                     }
-                    // 权威状态变化：重推全量快照；标记 watch 已消费避免空转。
+                    // 在构快照前标记当前版本已读，确保 send().await 期间产生的新 bump 不被吞掉。
+                    let _ = revision_rx.borrow_and_update();
                     let snapshot = json!({
                         "event": "initial_state",
                         "data": build_initial_state(&state.hub),
@@ -236,7 +237,6 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                     {
                         break;
                     }
-                    let _ = revision_rx.borrow_and_update();
                 },
                 _revoked = async {
                     match revoke_rx.as_mut() {

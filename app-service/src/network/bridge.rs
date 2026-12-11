@@ -13,6 +13,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// 追加一行诊断日志到 `%LOCALAPPDATA%\com.loopmaster.app\loopmaster.log`。
 ///
@@ -278,6 +279,10 @@ struct RecvStreamState {
     blocks_written: u64,
     /// 最近一次收到的单包样本数（诊断用）。
     last_packet_samples: usize,
+    /// 最近一次更新漂移补偿器的时间点（用于计算真实 dt）。
+    last_drift_update: Instant,
+    /// 最近一次输出漂移诊断日志的时间点（限频避免热路径高频同步写盘）。
+    last_drift_log: Option<Instant>,
 }
 
 /// 共享 UDP socket 的多流接收循环。
@@ -299,6 +304,8 @@ fn recv_loop(socket: UdpSocket, streams: Vec<(String, AudioFifoProducer)>, stop:
                 accum: Vec::new(),
                 blocks_written: 0,
                 last_packet_samples: 0,
+                last_drift_update: Instant::now(),
+                last_drift_log: None,
             };
             (name, state)
         })
@@ -354,12 +361,16 @@ fn recv_loop(socket: UdpSocket, streams: Vec<(String, AudioFifoProducer)>, stop:
             continue;
         };
         if let Some(state) = streams.get_mut(&stream_key) {
-            // 按位深解码 payload 为 f32。
+            // 按位深解码 payload 为 f32；校验采样率与声道数与内部格式一致，避免声道错位/变调。
             let Ok(bit_format) = header.bit_format() else {
                 continue;
             };
             let samples_per_channel = header.samples_per_channel();
             let channels = header.channels();
+            if channels != INTERNAL_CHANNELS || header.sample_rate_hz() != Ok(INTERNAL_SAMPLE_RATE)
+            {
+                continue;
+            }
             let sample_count = samples_per_channel * channels;
             let expected_payload = sample_count * bit_format.bytes_per_sample();
             let payload = &recv_buf[VBAN_HEADER_SIZE..len];
@@ -396,12 +407,24 @@ fn drain_all(streams: &mut HashMap<String, RecvStreamState>, block_samples: usiz
             accum,
             blocks_written,
             last_packet_samples,
+            last_drift_update,
+            last_drift_log,
         } = state;
-        // 时钟漂移：仅当流有数据（水位 > 0）时更新补偿器并诊断，
-        // 避免空闲流在每个 drain 周期刷屏；比例因子仅供诊断，不改变输出。
+        // 时钟漂移：仅当流有数据（水位 > 0）时按真实 dt 更新补偿器，
+        // 诊断日志限频为每流至少间隔 10 秒，避免热路径高频同步打开/写入日志文件。
         if jitter.fill_level() > 0 {
-            let ratio = comp.update(jitter.fill_level(), 0.1);
-            if (ratio - 1.0).abs() > 1e-3 {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(*last_drift_update)
+                .as_secs_f64()
+                .clamp(0.001, 1.0);
+            *last_drift_update = now;
+            let ratio = comp.update(jitter.fill_level(), dt);
+            let should_log = last_drift_log
+                .map(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if (ratio - 1.0).abs() > 1e-3 && should_log {
+                *last_drift_log = Some(now);
                 log_line(&format!(
                     "[vban:{name}] 时钟漂移比例 {ratio:.6} (水位 {})",
                     jitter.fill_level()

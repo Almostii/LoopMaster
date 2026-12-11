@@ -489,22 +489,16 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="strip-group-body strip-group-body-rows">
-                    {sends.map((send) => {
-                      const sourceName =
-                        state.sources.find((src) => src.id === send.source)?.display_name ??
-                        send.source ??
-                        "未知音源";
-                      return (
-                        <SendRow
-                          key={send.send_id}
-                          send={send}
-                          sourceName={sourceName}
-                          targetName={sinkName(state, send.external_output ?? "")}
-                          onGain={(db) => setSendGain(send.send_id, db)}
-                          onMute={(muted) => setSendMuted(send.send_id, muted)}
-                        />
-                      );
-                    })}
+                    {sends.map((send) => (
+                      <SendRow
+                        key={send.send_id}
+                        send={send}
+                        sourceName={channel.display_name}
+                        targetName={sinkName(state, send.external_output ?? "")}
+                        onGain={(db) => setSendGain(send.send_id, db)}
+                        onMute={(muted) => setSendMuted(send.send_id, muted)}
+                      />
+                    ))}
                   </div>
                 )}
               </div>

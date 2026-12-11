@@ -180,33 +180,40 @@ impl AuthState {
             return Err(AuthError::RateLimited);
         }
 
-        // 窗口未开启或已过期 → PairingClosed；窗口内凭据不匹配 → InvalidCredential。
-        let window_open = self
-            .pairing
-            .lock()
-            .expect("配对锁未中毒")
-            .as_ref()
-            .is_some_and(|pairing| pairing.expires_unix > now_unix());
-        if !window_open {
-            return Err(AuthError::PairingClosed);
-        }
-        let valid = {
-            let slot = self.pairing.lock().expect("配对锁未中毒");
-            let pairing = slot.as_ref().expect("窗口已确认开启");
-            let secret_ok = secret.is_some_and(|s| constant_time_eq(s, &pairing.secret));
-            let pin_ok = pin.is_some_and(|p| constant_time_eq(p, &pairing.pin));
-            secret_ok || pin_ok
+        // 单临界区原子完成窗口过期校验、凭据比对与一次性消耗，
+        // 避免分段加锁导致并发配对 TOCTOU panic（锁中毒）或重放双发凭证。
+        let pair_check = {
+            let mut slot = self.pairing.lock().unwrap_or_else(|p| p.into_inner());
+            let now = now_unix();
+            match slot.as_ref() {
+                Some(pairing) if pairing.expires_unix > now => {
+                    let secret_ok = secret.is_some_and(|s| constant_time_eq(s, &pairing.secret));
+                    let pin_ok = pin.is_some_and(|p| constant_time_eq(p, &pairing.pin));
+                    if secret_ok || pin_ok {
+                        // 兑换成功：在锁内立即作废窗口，保证单次有效。
+                        *slot = None;
+                        Ok(())
+                    } else {
+                        Err(AuthError::InvalidCredential)
+                    }
+                }
+                _ => {
+                    *slot = None;
+                    Err(AuthError::PairingClosed)
+                }
+            }
         };
-        if !valid {
-            self.rate
-                .lock()
-                .expect("限流锁未中毒")
-                .record_failure(client_ip, now_unix());
-            return Err(AuthError::InvalidCredential);
+        if let Err(err) = pair_check {
+            if matches!(err, AuthError::InvalidCredential) {
+                self.rate
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(client_ip, now_unix());
+            }
+            return Err(err);
         }
 
-        // 兑换成功：凭证作废 + 签发持久化 credential。
-        self.stop_pairing();
+        // 签发持久化 credential。
         let credential = random_hex(CREDENTIAL_BYTES);
         let credential_hash = sha256_hex(&credential);
         let device = TrustedDevice {
@@ -571,5 +578,34 @@ mod tests {
             extract_cookie(&headers, "lm_device").as_deref(),
             Some("abc123")
         );
+    }
+
+    #[test]
+    fn concurrent_pairing_issues_only_one_credential_without_panic() {
+        let config = temp_config("concurrent-pair");
+        let auth = std::sync::Arc::new(AuthState::new(config.clone()));
+        let info = auth.start_pairing();
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let auth = std::sync::Arc::clone(&auth);
+            let secret = info.secret.clone();
+            handles.push(std::thread::spawn(move || {
+                auth.pair(
+                    Some(&secret),
+                    None,
+                    &format!("Phone-{idx}"),
+                    &format!("10.0.0.{}", 10 + idx),
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        for h in handles {
+            if h.join().expect("并发配对不得 panic").is_ok() {
+                ok_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 1, "单次配对窗口并发兑换只允许成功一次");
+        assert_eq!(auth.list_devices().len(), 1);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 }

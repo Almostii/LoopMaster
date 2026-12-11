@@ -626,4 +626,27 @@ mod tests {
         assert_eq!(endpoint.subscriber_count(), 0);
         let _ = PathBuf::new(); // 保持导入
     }
+
+    #[tokio::test]
+    async fn multiple_subscribers_receive_independent_full_blocks() {
+        let endpoint = loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap();
+        let r1 = endpoint.subscribe();
+        let r2 = endpoint.subscribe();
+        assert_eq!(endpoint.subscriber_count(), 2);
+
+        let block: Vec<f32> = (0..960).map(|i| i as f32).collect();
+        assert_eq!(endpoint.write_bus_block(&block), 0);
+
+        let mut out1 = vec![0.0f32; 960];
+        let mut out2 = vec![0.0f32; 960];
+        assert_eq!(r1.pop(&mut out1), 960);
+        assert_eq!(r2.pop(&mut out2), 960);
+        assert_eq!(out1, block);
+        assert_eq!(out2, block);
+
+        drop(r1);
+        assert_eq!(endpoint.subscriber_count(), 1);
+        drop(r2);
+        assert_eq!(endpoint.subscriber_count(), 0);
+    }
 }

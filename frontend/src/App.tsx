@@ -188,6 +188,19 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 主题全局生效：挂载在 App 层，避免重启后默认路由页恒为浅色、必须进入设置页才切换。
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", settings.theme);
+  }, [settings.theme]);
+
+  // 切离路由工作区时清空选中状态，避免残留选中项。
+  useEffect(() => {
+    if (activeView !== "router") {
+      setSelectedCard(null);
+      setSelectedWireId(null);
+    }
+  }, [activeView]);
+
   // 应用启动/路由变化时，为已存在的进程来源补齐图标。
   // 依赖加入 executable_path，保证进程重连/PID 变化后也会重新加载。
   useEffect(() => {
@@ -448,6 +461,7 @@ function App() {
   /** 键盘 Delete 删除当前选中项（在重命名输入框等可编辑元素聚焦时跳过，
    * 让 Delete/Backspace 走正常的字符编辑；否则在重命名时按一下就删整张卡片）。 */
   useEffect(() => {
+    if (activeView !== "router") return;
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
       if (target) {
@@ -466,7 +480,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedCard, selectedWireId]);
+  }, [activeView, selectedCard, selectedWireId]);
 
   /** 切换音源开关：对该音源所有 send 统一 enabled */
   async function handleToggleSource(sourceId: string, on: boolean) {
@@ -493,7 +507,10 @@ function App() {
       setManualDialogOpen(true);
       return;
     }
-    const [kind, id] = value.split(":", 2);
+    const sepIdx = value.indexOf(":");
+    if (sepIdx < 0) return;
+    const kind = value.slice(0, sepIdx);
+    const id = value.slice(sepIdx + 1);
     if (kind === "proc") {
       const pid = Number(id);
       const process = processes.find((p) => p.pid === pid);

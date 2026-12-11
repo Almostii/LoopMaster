@@ -202,9 +202,8 @@ fn store_script(open_mode: &str, body: &[&str], ca_path: &Path) -> String {
             "$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new('{}')",
             ca_path.display().to_string().replace('\'', "''")
         ),
-        format!(
-            "$store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')"
-        ),
+        "$store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')"
+            .to_owned(),
         format!("$store.Open('{open_mode}')"),
         "try {".to_owned(),
     ];

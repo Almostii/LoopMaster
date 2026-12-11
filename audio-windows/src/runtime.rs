@@ -277,21 +277,29 @@ pub struct NetworkIoHandles {
 }
 
 /// 监听抽头（MonitorTap）端点：mixer worker → 媒体桥接（Web 监听）的
-/// 单 bus 丢旧 FIFO 通道。
+/// 单 bus 多订阅者丢旧 FIFO 扇出通道。
 ///
-/// 实时边界：mixer worker 侧只做一次原子读 +（有订阅者时）一次拷贝进
-/// 预分配 FIFO，无锁、无分配、不等待；无订阅者时零拷贝直接跳过。
-/// 消费侧（web runtime）通过 [`MonitorTapEndpoint::subscribe`] 取读取句柄，
-/// 句柄 Drop 时自动递减订阅计数。
+/// 实时边界：
+/// - 无订阅者时仅做一次原子读（零拷贝、零锁）；
+/// - 有订阅者时为每个订阅者维护独立 `LossyFifo`（满足 SPSC，避免多客户端
+///   同时监听同一 bus 互相抢读撕裂音频），实时写入全程 `try_lock` + `try_push`，
+///   遇锁竞争直接丢块计数，绝不阻塞 mixer worker；
+/// - 消费侧通过 [`MonitorTapEndpoint::subscribe`] 取读取句柄，Drop 时自动摘除。
+type MonitorTapSinkList = Vec<(u64, Arc<loopmaster_audio_core::LossyFifo>)>;
+
 #[derive(Clone)]
 pub struct MonitorTapEndpoint {
-    fifo: Arc<loopmaster_audio_core::LossyFifo>,
     subscribers: Arc<AtomicU64>,
+    sinks: Arc<Mutex<MonitorTapSinkList>>,
+    next_sub_id: Arc<AtomicU64>,
+    dropped_samples: Arc<AtomicU64>,
 }
 
-/// 监听读取句柄：持有期间该 bus 的抽头保持激活（有拷贝）。
+/// 监听读取句柄：持有期间独占一份独立的 `LossyFifo`。
 pub struct MonitorTapReader {
     endpoint: MonitorTapEndpoint,
+    sub_id: u64,
+    fifo: Arc<loopmaster_audio_core::LossyFifo>,
 }
 
 impl MonitorTapEndpoint {
@@ -299,28 +307,53 @@ impl MonitorTapEndpoint {
     pub const CAPACITY_SAMPLES: usize = 4 * DEFAULT_BLOCK_FRAMES * INTERNAL_CHANNELS;
 
     pub fn new() -> Result<Self, loopmaster_audio_core::FifoConfigError> {
+        // 构造时校验一次容量合法性，保持既有错误契约。
+        let _ = loopmaster_audio_core::LossyFifo::new(Self::CAPACITY_SAMPLES)?;
         Ok(Self {
-            fifo: Arc::new(loopmaster_audio_core::LossyFifo::new(
-                Self::CAPACITY_SAMPLES,
-            )?),
             subscribers: Arc::new(AtomicU64::new(0)),
+            sinks: Arc::new(Mutex::new(Vec::new())),
+            next_sub_id: Arc::new(AtomicU64::new(1)),
+            dropped_samples: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// mixer worker 实时路径：有订阅者时写入 bus block（满时丢旧），
-    /// 返回丢弃样本数（无订阅者返回 0 且零拷贝）。
+    /// mixer worker 实时路径：有订阅者时非阻塞写入每路独立丢旧 FIFO，
+    /// 返回本次合计丢弃样本数（无订阅者返回 0 且零拷贝）。
     pub fn write_bus_block(&self, block: &[f32]) -> u64 {
-        if self.subscribers.load(Ordering::Acquire) == 0 {
+        let count = self.subscribers.load(Ordering::Acquire);
+        if count == 0 || block.is_empty() {
             return 0;
         }
-        self.fifo.push(block)
+        let Ok(sinks) = self.sinks.try_lock() else {
+            let dropped = block.len() as u64 * count;
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+            return dropped;
+        };
+        let mut dropped = 0u64;
+        for (_, fifo) in sinks.iter() {
+            dropped += fifo.try_push(block);
+        }
+        if dropped > 0 {
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+        }
+        dropped
     }
 
-    /// 消费侧订阅：订阅计数 +1，返回读取句柄。
+    /// 消费侧订阅：为调用方分配独立 `LossyFifo`，订阅计数 +1。
     pub fn subscribe(&self) -> MonitorTapReader {
+        let fifo = Arc::new(
+            loopmaster_audio_core::LossyFifo::new(Self::CAPACITY_SAMPLES)
+                .expect("CAPACITY_SAMPLES 恒大于 0"),
+        );
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.push((sub_id, Arc::clone(&fifo)));
         self.subscribers.fetch_add(1, Ordering::AcqRel);
+        drop(sinks);
         MonitorTapReader {
             endpoint: self.clone(),
+            sub_id,
+            fifo,
         }
     }
 
@@ -331,25 +364,34 @@ impl MonitorTapEndpoint {
 
     /// 累计丢弃样本数。
     pub fn dropped_samples(&self) -> u64 {
-        self.fifo.dropped_samples()
+        self.dropped_samples.load(Ordering::Relaxed)
     }
 }
 
 impl MonitorTapReader {
     /// 非阻塞读取至多 `out.len()` 个样本，返回实际读取数。
     pub fn pop(&self, out: &mut [f32]) -> usize {
-        self.endpoint.fifo.pop(out)
+        self.fifo.pop(out)
     }
 
     /// 当前可读样本数。
     pub fn available_samples(&self) -> usize {
-        self.endpoint.fifo.available_samples()
+        self.fifo.available_samples()
     }
 }
 
 impl Drop for MonitorTapReader {
     fn drop(&mut self) {
-        self.endpoint.subscribers.fetch_sub(1, Ordering::AcqRel);
+        let mut sinks = self
+            .endpoint
+            .sinks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = sinks.len();
+        sinks.retain(|(id, _)| *id != self.sub_id);
+        if sinks.len() < before {
+            self.endpoint.subscribers.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -468,9 +510,26 @@ impl AudioEngine {
     /// （supervisor 在每个成功 session 后都会重发；首次 session 建好后即可拿到）。
     /// 引擎未运行（无 receiver）时返回 `None`。
     pub fn recv_network_handles(&self) -> Option<NetworkIoHandles> {
-        let mut slot = self.network_handles_rx.lock().expect("网络句柄锁未中毒");
+        let mut slot = self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         match slot.as_mut() {
             Some(rx) => rx.recv().ok(),
+            None => None,
+        }
+    }
+
+    /// 非阻塞轮询最近一次启动 session 的网络桥接句柄（若有）。
+    ///
+    /// 避免调用方在持有引擎互斥锁期间永久阻塞 `recv()` 导致全局死锁。
+    pub fn try_recv_network_handles(&self) -> Option<NetworkIoHandles> {
+        let mut slot = self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match slot.as_mut() {
+            Some(rx) => rx.try_recv().ok(),
             None => None,
         }
     }
@@ -538,7 +597,15 @@ impl AudioEngine {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
-        *self.graph_tx.lock().expect("路由通道锁未中毒") = None;
+        *self.graph_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .monitor_tap_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self.state.store(STATE_STOPPED, Ordering::Release);
         Ok(())
     }
