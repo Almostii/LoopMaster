@@ -1093,11 +1093,14 @@ fn open_render_sink(
             return Err(error);
         }
     };
+    // 显式请求 40 ms 共享模式缓冲下限（100ns 为单位），避免小缓冲驱动返回小于单 block（10 ms）
+    // 的缓冲容量导致渲染线程持续触发 NoSpace。
+    const RENDER_BUFFER_DURATION_HNS: i64 = 400_000;
     let initialize_result = unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            0,
+            RENDER_BUFFER_DURATION_HNS,
             0,
             format_ptr,
             None,

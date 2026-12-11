@@ -129,7 +129,7 @@ impl VBanReceiver {
         }
         // 解码 PCM 为 interleaved f32。
         let mut samples = vec![0.0f32; samples_per_channel * channels];
-        decode_samples(payload, header.bit_format()?, &mut samples);
+        decode_vban_payload(payload, header.bit_format()?, &mut samples);
         self.jitter.push(header.nu_frame, &samples)?;
         Ok(())
     }
@@ -154,42 +154,45 @@ impl VBanReceiver {
     }
 }
 
-/// 把 VBAN payload 按位深解码为 interleaved `f32`（-1..=1）。
-fn decode_samples(payload: &[u8], bit_format: VBanBitFormat, output: &mut [f32]) {
+/// 把 VBAN payload 按位深解码为 interleaved `f32`（-1..=1），边界不足时安全填 0。
+pub(crate) fn decode_vban_payload(payload: &[u8], bit_format: VBanBitFormat, output: &mut [f32]) {
     match bit_format {
         VBanBitFormat::Float32 => {
             for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload[i * 4..i * 4 + 4]
-                    .try_into()
-                    .expect("Float32 payload 长度校验");
-                *sample = f32::from_le_bytes(bytes);
+                let bytes: &[u8; 4] = payload
+                    .get(i * 4..i * 4 + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or(&[0u8; 4]);
+                *sample = f32::from_le_bytes(*bytes);
             }
         }
         VBanBitFormat::Int32 => {
             for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload[i * 4..i * 4 + 4]
-                    .try_into()
-                    .expect("Int32 payload 长度校验");
-                *sample = i32::from_le_bytes(bytes) as f32 / 2_147_483_647.0;
+                let bytes: &[u8; 4] = payload
+                    .get(i * 4..i * 4 + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or(&[0u8; 4]);
+                *sample = i32::from_le_bytes(*bytes) as f32 / 2_147_483_647.0;
             }
         }
         VBanBitFormat::Int24 => {
             for (i, sample) in output.iter_mut().enumerate() {
-                let b0 = payload[i * 3] as i32;
-                let b1 = payload[i * 3 + 1] as i32;
-                let b2 = payload[i * 3 + 2] as i32;
+                let b0 = payload.get(i * 3).copied().unwrap_or(0) as i32;
+                let b1 = payload.get(i * 3 + 1).copied().unwrap_or(0) as i32;
+                let b2 = payload.get(i * 3 + 2).copied().unwrap_or(0) as i32;
                 // 符号扩展 24 位有符号。
-                let raw = (b0) | (b1 << 8) | (b2 << 16);
+                let raw = b0 | (b1 << 8) | (b2 << 16);
                 let signed = if b2 & 0x80 != 0 { raw - (1 << 24) } else { raw };
                 *sample = signed as f32 / 8_388_607.0;
             }
         }
         VBanBitFormat::Int16 => {
             for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload[i * 2..i * 2 + 2]
-                    .try_into()
-                    .expect("Int16 payload 长度校验");
-                *sample = i16::from_le_bytes(bytes) as f32 / 32_767.0;
+                let bytes: &[u8; 2] = payload
+                    .get(i * 2..i * 2 + 2)
+                    .and_then(|s| s.try_into().ok())
+                    .unwrap_or(&[0u8; 2]);
+                *sample = i16::from_le_bytes(*bytes) as f32 / 32_767.0;
             }
         }
     }

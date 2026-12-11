@@ -195,6 +195,36 @@ pub struct AudioEngineStatus {
     pub stats: AudioEngineStats,
 }
 
+/// 单条 send 的无锁电平槽位：mixer 实时线程按序号原子写入，统计快照按需只读。
+struct SendMeterSlot {
+    id: String,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    rms_l: AtomicU32,
+    rms_r: AtomicU32,
+}
+
+impl SendMeterSlot {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            peak_l: AtomicU32::new(0),
+            peak_r: AtomicU32::new(0),
+            rms_l: AtomicU32::new(0),
+            rms_r: AtomicU32::new(0),
+        }
+    }
+}
+
+fn build_send_meter_table(plan: &MixerPlan) -> Arc<Vec<SendMeterSlot>> {
+    Arc::new(
+        plan.send_peaks()
+            .iter()
+            .map(|(id, _)| SendMeterSlot::new(id.0.clone()))
+            .collect(),
+    )
+}
+
 struct Counters {
     capture_packets: AtomicU64,
     captured_frames: AtomicU64,
@@ -215,15 +245,32 @@ struct Counters {
     rendered_peak: AtomicU32,
     rendered_non_silent_blocks: AtomicU64,
     monitor_tap_dropped_samples: AtomicU64,
-    /// 每条 send 的逐通道（L/R）输出峰值，随时间取最大值并衰减。
-    /// 用 Mutex<HashMap> 承载，因为需要按 send id 动态读写并整体快照。
-    send_peaks: Mutex<std::collections::HashMap<loopmaster_audio_core::SendId, [f32; 2]>>,
-    /// 每条 send 的逐通道（L/R）RMS，随 block 更新（与峰值同批）。
-    send_rms: Mutex<std::collections::HashMap<loopmaster_audio_core::SendId, [f32; 2]>>,
+    /// 当前路由计划的 send 电平原子表；仅在拓扑/plan 变更时替换 Arc，
+    /// mixer 10ms 热路径持有本地 Arc 副本直接原子写入，零锁零分配。
+    send_meters: Mutex<Arc<Vec<SendMeterSlot>>>,
 }
 
 impl Counters {
     fn snapshot(&self) -> AudioEngineStats {
+        let meters = Arc::clone(&self.send_meters.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut send_peaks = std::collections::HashMap::with_capacity(meters.len());
+        let mut send_rms = std::collections::HashMap::with_capacity(meters.len());
+        for slot in meters.iter() {
+            send_peaks.insert(
+                slot.id.clone(),
+                [
+                    f32::from_bits(slot.peak_l.load(Ordering::Relaxed)),
+                    f32::from_bits(slot.peak_r.load(Ordering::Relaxed)),
+                ],
+            );
+            send_rms.insert(
+                slot.id.clone(),
+                [
+                    f32::from_bits(slot.rms_l.load(Ordering::Relaxed)),
+                    f32::from_bits(slot.rms_r.load(Ordering::Relaxed)),
+                ],
+            );
+        }
         AudioEngineStats {
             capture_packets: self.capture_packets.load(Ordering::Relaxed),
             captured_frames: self.captured_frames.load(Ordering::Relaxed),
@@ -243,20 +290,8 @@ impl Counters {
             non_silent_packets: self.non_silent_packets.load(Ordering::Relaxed),
             rendered_peak: f32::from_bits(self.rendered_peak.load(Ordering::Relaxed)),
             rendered_non_silent_blocks: self.rendered_non_silent_blocks.load(Ordering::Relaxed),
-            send_peaks: self
-                .send_peaks
-                .lock()
-                .expect("峰值锁未中毒")
-                .iter()
-                .map(|(id, peaks)| (id.0.clone(), *peaks))
-                .collect(),
-            send_rms: self
-                .send_rms
-                .lock()
-                .expect("RMS 锁未中毒")
-                .iter()
-                .map(|(id, rms)| (id.0.clone(), *rms))
-                .collect(),
+            send_peaks,
+            send_rms,
             monitor_tap_dropped_samples: self.monitor_tap_dropped_samples.load(Ordering::Relaxed),
         }
     }
@@ -463,8 +498,7 @@ impl AudioEngine {
                 rendered_peak: AtomicU32::new(0),
                 rendered_non_silent_blocks: AtomicU64::new(0),
                 monitor_tap_dropped_samples: AtomicU64::new(0),
-                send_peaks: Mutex::new(std::collections::HashMap::new()),
-                send_rms: Mutex::new(std::collections::HashMap::new()),
+                send_meters: Mutex::new(Arc::new(Vec::new())),
             }),
             last_error: Arc::new(Mutex::new(None)),
             graph_tx: Arc::new(Mutex::new(None)),
@@ -1446,6 +1480,11 @@ fn mixer_worker(
     .map_err(|e| {
         fail(&state, &stop, &error, e.to_string());
     })?;
+    let mut meter_table = build_send_meter_table(&plan);
+    *counters
+        .send_meters
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&meter_table);
     let mut source_blocks = vec![vec![0.0f32; block_frames * INTERNAL_CHANNELS]; consumers.len()];
     let mut sink_blocks = vec![vec![0.0f32; block_frames * INTERNAL_CHANNELS]; producers.len()];
     let block_period = Duration::from_secs_f64(
@@ -1469,18 +1508,13 @@ fn mixer_worker(
                 INTERNAL_CHANNELS,
             ) {
                 Ok(next_plan) => {
-                    // plan 变更时清理已不存在的 send 峰值/RMS，避免旧路由数据残留。
-                    {
-                        let valid_ids: std::collections::HashSet<_> = next_plan
-                            .send_peaks()
-                            .iter()
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        let mut peaks = counters.send_peaks.lock().expect("峰值锁未中毒");
-                        peaks.retain(|id, _| valid_ids.contains(id));
-                        let mut rms = counters.send_rms.lock().expect("RMS 锁未中毒");
-                        rms.retain(|id, _| valid_ids.contains(id));
-                    }
+                    // plan 变更时整体替换原子电平表，天然清除已删除的 send 槽位。
+                    let next_meters = build_send_meter_table(&next_plan);
+                    *counters
+                        .send_meters
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next_meters);
+                    meter_table = next_meters;
                     plan = next_plan;
                     counters.graph_updates.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1549,19 +1583,17 @@ fn mixer_worker(
             fail(&state, &stop, &error, e.to_string());
             return Err(());
         }
-        // 收集每条 send 的逐通道（L/R）峰值与 RMS。
-        // 直接采用当前处理块的数值，由前端负责 peak-hold / decay 的平滑显示。
+        // 收集每条 send 的逐通道（L/R）峰值与 RMS：直接按预建槽位原子写入，零锁零分配。
+        for (slot, ((_, block_peaks), (_, block_rms))) in meter_table
+            .iter()
+            .zip(plan.send_peaks().iter().zip(plan.send_rms().iter()))
         {
-            let mut peaks = counters.send_peaks.lock().expect("峰值锁未中毒");
-            for (id, block_peaks) in plan.send_peaks() {
-                let entry = peaks.entry(id.clone()).or_insert([0.0f32; 2]);
-                entry.copy_from_slice(block_peaks);
-            }
-            let mut rms = counters.send_rms.lock().expect("RMS 锁未中毒");
-            for (id, block_rms) in plan.send_rms() {
-                let entry = rms.entry(id.clone()).or_insert([0.0f32; 2]);
-                entry.copy_from_slice(block_rms);
-            }
+            slot.peak_l
+                .store(block_peaks[0].to_bits(), Ordering::Relaxed);
+            slot.peak_r
+                .store(block_peaks[1].to_bits(), Ordering::Relaxed);
+            slot.rms_l.store(block_rms[0].to_bits(), Ordering::Relaxed);
+            slot.rms_r.store(block_rms[1].to_bits(), Ordering::Relaxed);
         }
 
         // 监听抽头：把各 bus 的混音结果多写一份到预分配丢旧 FIFO。

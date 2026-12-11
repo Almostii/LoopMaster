@@ -58,6 +58,7 @@ use loopmaster_audio_core::{
 };
 use loopmaster_audio_windows::NetworkIoHandles;
 
+use crate::network::receiver::decode_vban_payload;
 use crate::network::sender::VBanSender;
 
 /// 桥接错误。
@@ -168,8 +169,11 @@ impl NetworkBridge {
         if sources.is_empty() && sinks.is_empty() {
             return Err(NetworkBridgeError::NoSources);
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
+        // 提前构造桥接实例，利用 Drop 保证中途任一线程/发送器初始化失败时自动停止并回收已启动线程。
+        let mut bridge = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+        };
 
         // 接收：单个共享 UDP socket（绑定 6980），按流名分发到各流的 jitter buffer。
         if !sources.is_empty() {
@@ -189,12 +193,12 @@ impl NetworkBridge {
                 sock.bind(&receiver_bind.into())?;
                 std::net::UdpSocket::from(sock)
             };
-            let stop_clone = Arc::clone(&stop);
+            let stop_clone = Arc::clone(&bridge.stop);
             let streams: Vec<(String, AudioFifoProducer)> = sources
                 .into_iter()
                 .map(|s| (s.stream_name, s.producer))
                 .collect();
-            threads.push(
+            bridge.threads.push(
                 thread::Builder::new()
                     .name("loopmaster-vban-recv".into())
                     .spawn(move || {
@@ -208,14 +212,14 @@ impl NetworkBridge {
         for sink in sinks {
             let mut consumer = sink.consumer;
             let mut sender = VBanSender::new()?;
-            let stop_clone = Arc::clone(&stop);
+            let stop_clone = Arc::clone(&bridge.stop);
             let target = sink.target;
             let stream_name = sink.stream_name;
             let sample_rate = sink.sample_rate;
             let channels = sink.channels;
             let bit_format = sink.bit_format;
             let block_frames = sink.block_frames;
-            threads.push(
+            bridge.threads.push(
                 thread::Builder::new()
                     .name(format!("loopmaster-vban-send-{stream_name}"))
                     .spawn(move || {
@@ -245,17 +249,18 @@ impl NetworkBridge {
             );
         }
 
-        Ok(Self { stop, threads })
+        Ok(bridge)
     }
 
-    /// 停止所有收发线程。
+    /// 停止并回收所有收发线程。
     ///
-    /// **不 join**：调用方通常在 UI/命令线程，而收发线程可能正阻塞在 socket 或
-    /// FIFO 等待上；join 会让调用方（进而整个界面）卡死。置位 stop 后直接 detach，
-    /// 线程在各自循环的下一次检查点自行退出。
+    /// 收发循环均采用非阻塞 socket/FIFO（每 1~5 ms 检查 `stop` 标志），join 通常在数毫秒内
+    /// 完成，确保 UDP 端口句柄在下次快速重启前彻底释放，避免 `SO_REUSEADDR` 下旧线程抢包。
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.threads.clear();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -456,49 +461,6 @@ fn drain_all(streams: &mut HashMap<String, RecvStreamState>, block_samples: usiz
     }
 }
 
-/// 把 VBAN payload 按位深解码为 interleaved `f32`（-1..=1）。
-fn decode_vban_payload(payload: &[u8], bit_format: VBanBitFormat, output: &mut [f32]) {
-    match bit_format {
-        VBanBitFormat::Float32 => {
-            for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload
-                    .get(i * 4..i * 4 + 4)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or(&[0u8; 4]);
-                *sample = f32::from_le_bytes(*bytes);
-            }
-        }
-        VBanBitFormat::Int32 => {
-            for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload
-                    .get(i * 4..i * 4 + 4)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or(&[0u8; 4]);
-                *sample = i32::from_le_bytes(*bytes) as f32 / 2_147_483_647.0;
-            }
-        }
-        VBanBitFormat::Int24 => {
-            for (i, sample) in output.iter_mut().enumerate() {
-                let b0 = payload.get(i * 3).copied().unwrap_or(0) as i32;
-                let b1 = payload.get(i * 3 + 1).copied().unwrap_or(0) as i32;
-                let b2 = payload.get(i * 3 + 2).copied().unwrap_or(0) as i32;
-                let raw = b0 | (b1 << 8) | (b2 << 16);
-                let signed = if b2 & 0x80 != 0 { raw - (1 << 24) } else { raw };
-                *sample = signed as f32 / 8_388_607.0;
-            }
-        }
-        VBanBitFormat::Int16 => {
-            for (i, sample) in output.iter_mut().enumerate() {
-                let bytes = payload
-                    .get(i * 2..i * 2 + 2)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or(&[0u8; 2]);
-                *sample = i16::from_le_bytes(*bytes) as f32 / 32_767.0;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,9 +468,9 @@ mod tests {
     use loopmaster_audio_core::AudioFifo;
 
     fn random_port() -> u16 {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+        // 用 UDP socket 探测空闲端口，避免 Windows 下 TcpListener 选到被排除的 UDP 端口段导致 WSAEACCES (10013)。
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
     }
 
     const CHANNELS: usize = 2;
