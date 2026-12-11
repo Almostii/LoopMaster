@@ -51,13 +51,10 @@ export function VuMeter({
     peakTime: 0,
     target: 0,
   });
+  const rafRef = useRef<number | null>(null);
+  const startLoopRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    stateRef.current.target = Math.min(100, Math.max(0, level));
-  }, [level]);
-
-  useEffect(() => {
-    let raf = 0;
     const step = () => {
       const state = stateRef.current;
       const { target, current, peak, peakTime } = state;
@@ -75,8 +72,9 @@ export function VuMeter({
         state.peak = target;
         state.peakTime = now;
       } else if (now - peakTime > peakHoldMs) {
-        const peakNext = peak + (current - peak) * 0.12;
-        state.peak = Math.max(current, Math.max(0, peakNext));
+        const peakNext = peak + (state.current - peak) * 0.12;
+        state.peak = Math.max(state.current, Math.max(0, peakNext));
+        if (state.peak < 0.05 && state.current === 0) state.peak = 0;
       }
 
       const bar = barRef.current;
@@ -84,12 +82,39 @@ export function VuMeter({
         bar.style.width = `${state.current}%`;
       }
 
-      raf = requestAnimationFrame(step);
+      // 归零静默后停止 rAF，待 level 再次非零变化时恢复，避免空闲常驻 60fps 唤醒。
+      if (state.target === 0 && state.current === 0 && state.peak === 0) {
+        rafRef.current = null;
+        return;
+      }
+
+      rafRef.current = requestAnimationFrame(step);
     };
 
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
+    const start = () => {
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(step);
+    };
+    startLoopRef.current = start;
+    if (stateRef.current.target > 0 || stateRef.current.current > 0 || stateRef.current.peak > 0) {
+      start();
+    }
+
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
   }, [attack, decay, peakHoldMs]);
+
+  useEffect(() => {
+    const clamped = Number.isFinite(level) ? Math.min(100, Math.max(0, level)) : 0;
+    stateRef.current.target = clamped;
+    if (clamped > 0 || stateRef.current.current > 0 || stateRef.current.peak > 0) {
+      startLoopRef.current();
+    }
+  }, [level]);
 
   const defaultLeft = "label-source";
   const defaultRight = "label-monitor";

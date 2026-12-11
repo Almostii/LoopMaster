@@ -466,3 +466,13 @@ export function onProcessRestored(
     handler(e.payload.source_id, e.payload.process_id),
   );
 }
+
+/** 权威状态 revision 变化事件（含远程 Web 控制台等外部修改）。 */
+export function onStateRevisionChanged(
+  handler: (revision: number) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime) return Promise.resolve(() => {});
+  return listen<{ revision: number }>("state-revision-changed", (e) =>
+    handler(e.payload.revision),
+  );
+}

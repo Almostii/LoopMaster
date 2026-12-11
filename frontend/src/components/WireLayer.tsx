@@ -45,12 +45,27 @@ export default function WireLayer({
     sourceIsRight: boolean;
     hoverEl: Element | null;
   } | null>(null);
+  const hoveredSocketsRef = useRef<Set<Element>>(new Set());
   const [, forceRender] = useState(0);
 
-  // 每次路由变化后重算连线坐标
+  // 每次路由变化后重算连线坐标，并清理可能因连线删除残留的 .connected 样式。
   useEffect(() => {
+    for (const el of hoveredSocketsRef.current) {
+      el.classList.remove("connected");
+    }
+    hoveredSocketsRef.current.clear();
     forceRender((v) => v + 1);
   }, [wires]);
+
+  useEffect(() => {
+    const hovered = hoveredSocketsRef.current;
+    return () => {
+      for (const el of hovered) {
+        el.classList.remove("connected");
+      }
+      hovered.clear();
+    };
+  }, []);
 
   // 监听拓扑容器尺寸/子元素变化（如卡片展开/收起），自动重绘连线。
   useEffect(() => {
@@ -73,14 +88,28 @@ export default function WireLayer({
     }
 
     const mo = new MutationObserver((mutations) => {
+      const svg = svgRef.current;
+      let relevant = false;
       for (const m of mutations) {
+        // 忽略自身 SVG 图层内的连线/临时线重绘，避免自触发无限调度。
+        if (svg && (m.target === svg || svg.contains(m.target))) {
+          continue;
+        }
+        relevant = true;
         for (const node of m.addedNodes) {
-          if (node instanceof Element && node.classList.contains("node-card")) {
-            ro.observe(node);
+          if (node instanceof Element) {
+            if (node.classList.contains("node-card")) {
+              ro.observe(node);
+            }
+            for (const nested of node.querySelectorAll(".node-card")) {
+              ro.observe(nested);
+            }
           }
         }
       }
-      schedule();
+      if (relevant) {
+        schedule();
+      }
     });
     mo.observe(container, { childList: true, subtree: true });
 
@@ -121,16 +150,12 @@ export default function WireLayer({
           from: p1,
           to: { x: e.clientX - svgRect.left, y: e.clientY - svgRect.top },
         });
-      } else if (target.closest("path.wire")) {
-        const path = target.closest("path.wire") as SVGPathElement;
-        const wireId = path.dataset.wireId;
-        if (wireId) onWireClick(wireId);
       }
     }
 
     container.addEventListener("pointerdown", onPointerDown);
     return () => container.removeEventListener("pointerdown", onPointerDown);
-  }, [svgRef, onWireClick]);
+  }, [svgRef]);
 
   // 全局指针移动与松开：绘制临时连线 + 吸附
   // 注意：必须使用 pointer 事件而非 mouse 事件。onPointerDown 中对
@@ -165,6 +190,14 @@ export default function WireLayer({
       setTemp({ from: p1, to: { x: targetX, y: targetY } });
     }
 
+    function cancelDrag() {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (drag.hoverEl) drag.hoverEl.classList.remove("snap-target");
+      dragRef.current = null;
+      setTemp(null);
+    }
+
     function onUp() {
       const drag = dragRef.current;
       if (!drag) return;
@@ -175,16 +208,19 @@ export default function WireLayer({
         const toId = toEl.getAttribute("data-socket-id");
         if (fromId && toId) onConnect(fromId, toId);
       }
-      if (drag.hoverEl) drag.hoverEl.classList.remove("snap-target");
-      dragRef.current = null;
-      setTemp(null);
+      cancelDrag();
     }
 
     document.addEventListener("pointermove", onMove);
     document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", cancelDrag);
+    window.addEventListener("blur", cancelDrag);
     return () => {
       document.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", cancelDrag);
+      window.removeEventListener("blur", cancelDrag);
+      cancelDrag();
     };
   }, [onConnect, svgRef]);
 
@@ -218,10 +254,14 @@ export default function WireLayer({
             onMouseEnter={() => {
               fromEl.classList.add("connected");
               toEl.classList.add("connected");
+              hoveredSocketsRef.current.add(fromEl);
+              hoveredSocketsRef.current.add(toEl);
             }}
             onMouseLeave={() => {
               fromEl.classList.remove("connected");
               toEl.classList.remove("connected");
+              hoveredSocketsRef.current.delete(fromEl);
+              hoveredSocketsRef.current.delete(toEl);
             }}
           />
         );

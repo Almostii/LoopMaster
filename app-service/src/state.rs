@@ -413,8 +413,12 @@ impl StateHub {
                 .iter()
                 .zip(taps.iter())
                 .any(|((a, _), (b, _))| a.0 != b.0);
-        *slot = taps;
+        let old = std::mem::replace(&mut *slot, taps);
         drop(slot);
+        // 标记被替换/清空的旧抽头已关闭，使绑在旧 session 上的监听编码任务及时退出。
+        for (_, tap) in old {
+            tap.close();
+        }
         if changed {
             self.bump();
         }

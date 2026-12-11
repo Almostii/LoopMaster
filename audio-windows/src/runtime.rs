@@ -293,6 +293,7 @@ pub struct MonitorTapEndpoint {
     sinks: Arc<Mutex<MonitorTapSinkList>>,
     next_sub_id: Arc<AtomicU64>,
     dropped_samples: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
 }
 
 /// 监听读取句柄：持有期间独占一份独立的 `LossyFifo`。
@@ -314,6 +315,7 @@ impl MonitorTapEndpoint {
             sinks: Arc::new(Mutex::new(Vec::new())),
             next_sub_id: Arc::new(AtomicU64::new(1)),
             dropped_samples: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -366,6 +368,16 @@ impl MonitorTapEndpoint {
     pub fn dropped_samples(&self) -> u64 {
         self.dropped_samples.load(Ordering::Relaxed)
     }
+
+    /// 标记该抽头对应的引擎 session 已结束，通知所有读取端退出轮询。
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// 抽头是否已随旧引擎 session 关闭。
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl MonitorTapReader {
@@ -377,6 +389,11 @@ impl MonitorTapReader {
     /// 当前可读样本数。
     pub fn available_samples(&self) -> usize {
         self.fifo.available_samples()
+    }
+
+    /// 对应抽头是否已关闭（引擎停止或重建 session 后返回 `true`）。
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.is_closed()
     }
 }
 

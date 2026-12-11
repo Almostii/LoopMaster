@@ -522,12 +522,6 @@ fn forward_event(app: &tauri::AppHandle, event: ServiceEvent) {
 // 只读命令
 // ---------------------------------------------------------------------------
 
-/// 连通性测试。
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {name}! You've been greeted from Rust!")
-}
-
 /// 返回当前应用版本号（来自 Cargo.toml，与 tauri.conf.json 保持一致）。
 #[tauri::command]
 fn get_app_version() -> String {
@@ -543,34 +537,51 @@ struct LatestRelease {
     page: String,
 }
 
+/// 从 GitHub Releases 跳转 URL 提取版本标签（剥离 `?query`、`#fragment` 与末尾 `/`）。
+fn parse_latest_release_tag(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/releases/tag/")?;
+    let trimmed = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// 通过 Releases 页 302 跳转探测最新版本。
 ///
 /// 故意不走 GitHub API：未认证限额每 IP 每小时 60 次，走代理的共享出口 IP
 /// 几乎必然超限（403）。Releases 页跳转目标是同站 URL，跟随重定向后
 /// 从最终地址解析出标签即可，无限额。
+/// 网络阻塞调用放到 `spawn_blocking` 并配置连接/总超时，避免卡住 Tauri 异步调度器。
 #[tauri::command]
 async fn check_latest_release() -> Result<LatestRelease, String> {
-    const RELEASES_LATEST: &str = "https://github.com/Almostii/LoopMaster/releases/latest";
-    let agent = ureq::AgentBuilder::new().build();
-    let res = agent.get(RELEASES_LATEST).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => {
-            if code == 403 || code == 429 {
-                format!("GitHub 响应 {code}（限流或被拒），请稍后重试")
-            } else {
-                format!("GitHub 响应 {code}")
+    tauri::async_runtime::spawn_blocking(|| {
+        const RELEASES_LATEST: &str = "https://github.com/Almostii/LoopMaster/releases/latest";
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .build();
+        let res = agent.get(RELEASES_LATEST).call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => {
+                if code == 403 || code == 429 {
+                    format!("GitHub 响应 {code}（限流或被拒），请稍后重试")
+                } else {
+                    format!("GitHub 响应 {code}")
+                }
             }
-        }
-        other => format!("网络错误：{other}"),
-    })?;
-    let url = res.get_url().to_string();
-    if !url.contains("/releases/tag/") {
-        return Err(format!("无法从跳转地址解析版本：{url}"));
-    }
-    let latest = url.rsplit('/').next().unwrap_or_default().to_string();
-    if latest.is_empty() {
-        return Err(format!("无法从跳转地址解析版本：{url}"));
-    }
-    Ok(LatestRelease { latest, page: url })
+            other => format!("网络错误：{other}"),
+        })?;
+        let url = res.get_url().to_string();
+        let latest = parse_latest_release_tag(&url)
+            .ok_or_else(|| format!("无法从跳转地址解析版本：{url}"))?;
+        Ok(LatestRelease { latest, page: url })
+    })
+    .await
+    .map_err(|e| format!("检查更新任务异常：{e}"))?
 }
 
 /// 返回本机网络身份（node_id/device_name/network_enabled/web_port）。
@@ -962,6 +973,9 @@ fn set_network_enabled(
         }
         Err(e) => {
             log_line(&format!("set_network_enabled: 配置读取失败 {e}"));
+            if enabled {
+                stop_advertising(&state); // 回滚已发布的 Advertiser
+            }
             return Err(config_error_brief(e));
         }
     };
@@ -985,7 +999,7 @@ fn set_network_enabled(
             cached.web_port,
         )
     };
-    let brief = NodeIdentityBrief {
+    let mut brief = NodeIdentityBrief {
         node_id: cached_node_id,
         device_name: cached_device_name,
         network_enabled: enabled,
@@ -1000,6 +1014,9 @@ fn set_network_enabled(
             log_line(&format!(
                 "set_network_enabled: Web 控制台启动失败: {error:?}"
             ));
+        } else {
+            // 首次开启时 web_port 可能由 0 补齐为默认 8920，同步回返回值。
+            brief.web_port = state.identity().web_port;
         }
     }
     // 开启网络功能：VBAN 桥接的 FIFO 是引擎 session 的一部分，关闭开关时桥接
@@ -1019,31 +1036,56 @@ fn set_network_enabled(
         if running {
             log_line("set_network_enabled: 步骤8 引擎运行中，重启以重建 VBAN 桥接");
             let bridge_state = state.inner().clone();
-            // 在后台线程重启引擎，避免阻塞 UI 命令线程。
+            // 在后台线程重启引擎，避免阻塞 UI 命令线程；持 route_operation 锁与路由编辑/启停串行化。
             std::thread::Builder::new()
                 .name("loopmaster-restart-for-bridge".into())
                 .spawn(move || {
+                    let _op = bridge_state.route_operation();
+                    if !bridge_state.identity().network_enabled {
+                        return;
+                    }
                     log_line("set_network_enabled: 后台重启引擎（stop）");
                     {
                         let engine = bridge_state.engine();
                         if let Some(e) = engine.as_ref() {
-                            let _ = e.command(loopmaster_app_service::EngineCommand::Stop);
+                            if let Err(err) = e.command(loopmaster_app_service::EngineCommand::Stop)
+                            {
+                                log_line(&format!("set_network_enabled: 后台停止引擎失败: {err}"));
+                            }
                         }
                     }
                     bridge_state.bump();
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    log_line("set_network_enabled: 后台重启引擎（start）");
-                    {
-                        let engine = bridge_state.engine();
-                        if let Some(e) = engine.as_ref() {
-                            let _ = e.command(loopmaster_app_service::EngineCommand::Start);
-                        }
+                    if !bridge_state.identity().network_enabled {
+                        return;
                     }
+                    log_line("set_network_enabled: 后台重启引擎（start）");
+                    let start_ok = {
+                        let engine = bridge_state.engine();
+                        match engine.as_ref() {
+                            Some(e) => {
+                                match e.command(loopmaster_app_service::EngineCommand::Start) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        log_line(&format!(
+                                            "set_network_enabled: 后台重启引擎失败: {err}"
+                                        ));
+                                        false
+                                    }
+                                }
+                            }
+                            None => false,
+                        }
+                    };
                     bridge_state.bump();
-                    // Start 后 supervisor 会重建 session 并 send 新句柄，
-                    // 此时才 spawn bridge 等待句柄。
-                    log_line("set_network_enabled: 后台重启完成，spawn bridge");
-                    spawn_network_bridge(app, bridge_state);
+                    let should_spawn = start_ok && bridge_state.identity().network_enabled;
+                    drop(_op);
+                    if should_spawn {
+                        // Start 后 supervisor 会重建 session 并 send 新句柄，
+                        // 此时才 spawn bridge 等待句柄。
+                        log_line("set_network_enabled: 后台重启完成，spawn bridge");
+                        spawn_network_bridge(app, bridge_state);
+                    }
                 })
                 .expect("创建引擎重启线程失败");
         }
@@ -1388,7 +1430,8 @@ fn forward_send_to_engine(
     }
     engine.command(command).map_err(service_error_brief)?;
     drop(engine_slot);
-    state.bump();
+    // 不在此处提前 bump：调用方 apply_route_edit 会在 replace_editor 后统一 bump，
+    // 避免订阅者提前收到携带旧草稿的快照。
     Ok(())
 }
 
@@ -1947,52 +1990,65 @@ fn spawn_process_watcher(app: tauri::AppHandle, state: Arc<AppState>) {
                         Ok(list) => list,
                         Err(_) => continue,
                     };
-                // 收集失效的 ProcessLoopback 声源：(id, executable_path, 旧 pid)
-                let stale: Vec<(SourceId, String, u32)> = {
-                    let editor = state.editor();
-                    editor
-                        .draft()
-                        .sources
-                        .iter()
-                        .filter(|s| s.kind == SourceKind::ProcessLoopback)
-                        .filter_map(|s| {
-                            let pid = s.process_id?;
-                            let path = s.executable_path.clone()?;
+                // 持 route_operation 锁读取并更新草稿，避免与 apply_route_edit/start_engine 竞态；
+                // 同时跟踪已绑定的活跃 PID，防止多进程应用（如 Chrome/Discord）重复绑到同一 PID。
+                let mut restored_events: Vec<(String, u32)> = Vec::new();
+                {
+                    let _op = state.route_operation();
+                    let mut used_pids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    let stale: Vec<(SourceId, String, u32)> = {
+                        let editor = state.editor();
+                        let mut stale_list = Vec::new();
+                        for s in &editor.draft().sources {
+                            if s.kind != SourceKind::ProcessLoopback {
+                                continue;
+                            }
+                            let Some(pid) = s.process_id else {
+                                continue;
+                            };
                             let alive = processes.iter().any(|p| p.pid == pid);
                             if alive {
-                                None
-                            } else {
-                                Some((s.id.clone(), path, pid))
+                                used_pids.insert(pid);
+                            } else if let Some(path) = s.executable_path.clone() {
+                                stale_list.push((s.id.clone(), path, pid));
                             }
-                        })
-                        .collect()
-                };
-                for (source_id, path, old_pid) in stale {
-                    // 同一可执行路径下找新 PID
-                    let new_pid = processes
-                        .iter()
-                        .find(|p| {
-                            p.executable_path.as_deref() == Some(path.as_str()) && p.pid != old_pid
-                        })
-                        .map(|p| p.pid);
-                    let Some(new_pid) = new_pid else {
-                        continue;
+                        }
+                        stale_list
                     };
-                    let applied = {
-                        state.editor().apply(RouteEdit::SetSourceProcessId {
-                            source_id: source_id.clone(),
-                            process_id: Some(new_pid),
-                        })
-                    };
-                    if applied.is_err() {
-                        continue;
+                    for (source_id, path, old_pid) in stale {
+                        // 同一可执行路径下优先找未被其他声源占用的新 PID
+                        let new_pid = processes
+                            .iter()
+                            .find(|p| {
+                                p.executable_path.as_deref() == Some(path.as_str())
+                                    && p.pid != old_pid
+                                    && !used_pids.contains(&p.pid)
+                            })
+                            .map(|p| p.pid);
+                        let Some(new_pid) = new_pid else {
+                            continue;
+                        };
+                        let applied = {
+                            state.editor().apply(RouteEdit::SetSourceProcessId {
+                                source_id: source_id.clone(),
+                                process_id: Some(new_pid),
+                            })
+                        };
+                        if applied.is_err() {
+                            continue;
+                        }
+                        used_pids.insert(new_pid);
+                        state.bump();
+                        let _ = persist_config(&state);
+                        restored_events.push((source_id.0, new_pid));
                     }
-                    state.bump();
-                    let _ = persist_config(&state);
+                }
+                for (source_id, new_pid) in restored_events {
                     let _ = app.emit(
                         "process-restored",
                         serde_json::json!({
-                            "source_id": source_id.0,
+                            "source_id": source_id,
                             "process_id": new_pid,
                         }),
                     );
@@ -2582,13 +2638,47 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "quit" => {
-                app.exit(0);
+                let app_handle = app.clone();
+                let shutdown_state = app.state::<Arc<AppState>>().inner().clone();
+                // 后台有序释放引擎、桥接、Web 服务与 mDNS，完成后再退出进程。
+                if std::thread::Builder::new()
+                    .name("loopmaster-graceful-quit".into())
+                    .spawn(move || {
+                        shutdown_app_resources(&shutdown_state);
+                        app_handle.exit(0);
+                    })
+                    .is_err()
+                {
+                    shutdown_app_resources(&app.state::<Arc<AppState>>());
+                    app.exit(0);
+                }
             }
             _ => {}
         })
         .build(app)?;
 
     Ok(())
+}
+
+/// 进程退出前有序释放运行时资源：停止音频引擎、VBAN 桥接、内嵌 Web 控制台与 mDNS。
+fn shutdown_app_resources(state: &AppState) {
+    log_line("shutdown: 开始有序释放引擎与网络资源");
+    state.clear_monitor_taps();
+    if let Some(engine) = state.take_engine() {
+        let _ = engine.command(EngineCommand::Stop);
+        drop(engine);
+    }
+    stop_network_bridge(state);
+    if let Some(web) = state.web().take() {
+        web.shutdown();
+    }
+    let advertiser = {
+        let mut slot = state.discovery();
+        slot.as_mut().and_then(|d| d.take_advertiser())
+    };
+    drop(advertiser);
+    let _ = state.discovery().take();
+    log_line("shutdown: 资源释放完成");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2630,25 +2720,54 @@ pub fn run() {
                 eprintln!("创建系统托盘失败");
             }
 
-            // 关闭主窗口时隐藏而非退出，使音频路由在后台持续运行
+            // 启动时对账系统开机自启状态，避免注册表与配置文件漂移。
+            if let Ok(os_autostart) = app.autolaunch().is_enabled() {
+                if os_autostart != settings.start_on_boot {
+                    if let Err(err) = set_autostart(app.handle(), settings.start_on_boot) {
+                        log_line(&format!("启动对账自启状态失败: {}", err.message));
+                    }
+                }
+            }
+
+            // 仅在系统托盘可用时拦截关闭事件并隐藏至托盘；托盘不可用时允许正常退出并释放资源，
+            // 避免主窗口隐藏后应用彻底不可达。
             if let Some(window) = app.get_webview_window("main") {
                 let win = window.clone();
+                let close_state = app.state::<Arc<AppState>>().inner().clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        if let Err(e) = win.hide() {
-                            eprintln!("隐藏窗口失败: {e}");
+                        if tray_ok {
+                            api.prevent_close();
+                            if let Err(e) = win.hide() {
+                                eprintln!("隐藏窗口失败: {e}");
+                            }
+                        } else {
+                            shutdown_app_resources(&close_state);
                         }
                     }
                 });
+
+                // tauri.conf.json 中主窗口默认 visible: false，避免 launch_hidden 闪窗；
+                // 非隐藏启动或托盘创建失败时在此显式显示。
+                if !(settings.launch_hidden && tray_ok) {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
 
-            // 启动时若配置了"隐藏主窗口"，则不显示（仅驻留托盘）。
-            // 若托盘创建失败，为避免应用完全不可控，强制显示主窗口。
-            if settings.launch_hidden && tray_ok {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
+            // 权威状态 revision 订阅：把远程 Web 控制台等外部状态变更实时推送给桌面前端。
+            {
+                let rev_app = app.handle().clone();
+                let mut rev_rx = app.state::<Arc<AppState>>().subscribe();
+                tauri::async_runtime::spawn(async move {
+                    while rev_rx.changed().await.is_ok() {
+                        let revision = *rev_rx.borrow_and_update();
+                        let _ = rev_app.emit(
+                            "state-revision-changed",
+                            serde_json::json!({ "revision": revision }),
+                        );
+                    }
+                });
             }
 
             // 后台进程监控：进程重启后按可执行路径自动重绑 ProcessLoopback 声源
@@ -2683,7 +2802,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             get_app_version,
             check_latest_release,
             get_node_identity,
@@ -2729,6 +2847,28 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_latest_release_tag_strips_query_and_fragment() {
+        assert_eq!(
+            parse_latest_release_tag("https://github.com/Almostii/LoopMaster/releases/tag/v1.2.3"),
+            Some("v1.2.3".to_owned())
+        );
+        assert_eq!(
+            parse_latest_release_tag(
+                "https://github.com/Almostii/LoopMaster/releases/tag/v1.2.3-beta.1/?ref=nav#assets"
+            ),
+            Some("v1.2.3-beta.1".to_owned())
+        );
+        assert_eq!(
+            parse_latest_release_tag("https://github.com/Almostii/LoopMaster/releases"),
+            None
+        );
+        assert_eq!(
+            parse_latest_release_tag("https://github.com/Almostii/LoopMaster/releases/tag/"),
+            None
+        );
+    }
 
     fn sample_graph() -> RouteGraph {
         RouteGraph {

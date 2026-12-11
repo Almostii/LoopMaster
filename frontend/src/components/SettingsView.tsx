@@ -15,14 +15,46 @@ interface UpdateInfo {
   page: string;
 }
 
-/** 语义化版本号比较：v0.1.0 / 0.1.0 均可；返回 a > b。 */
+/** 语义化版本号解析：支持 v1.2.3 / 1.2.3-beta.1+build。 */
+function parseSemver(raw: string): { core: number[]; pre: string[] } {
+  const withoutV = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+  const dashIdx = withoutV.indexOf("-");
+  const coreStr = dashIdx >= 0 ? withoutV.slice(0, dashIdx) : withoutV;
+  const preStr = dashIdx >= 0 ? withoutV.slice(dashIdx + 1) : "";
+  const core = coreStr.split(".").map((part) => {
+    const n = Number.parseInt(part, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  const pre = preStr ? preStr.split(".").filter(Boolean) : [];
+  return { core, pre };
+}
+
+/** 语义化版本号比较：v0.1.0 / 0.1.0 / v1.2.3-beta.1 均可；返回 a > b。 */
 function isNewer(a: string, b: string): boolean {
-  const pa = a.replace(/^v/i, "").split(".").map(Number);
-  const pb = b.replace(/^v/i, "").split(".").map(Number);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const na = pa[i] ?? 0;
-    const nb = pb[i] ?? 0;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  const coreLen = Math.max(pa.core.length, pb.core.length);
+  for (let i = 0; i < coreLen; i++) {
+    const na = pa.core[i] ?? 0;
+    const nb = pb.core[i] ?? 0;
     if (na !== nb) return na > nb;
+  }
+  // 主版本相同时：正式版（无预发布后缀）高于预发布版。
+  if (pa.pre.length === 0 && pb.pre.length === 0) return false;
+  if (pa.pre.length === 0) return true;
+  if (pb.pre.length === 0) return false;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return false;
+    if (ib === undefined) return true;
+    if (ia === ib) continue;
+    const numA = /^\d+$/.test(ia);
+    const numB = /^\d+$/.test(ib);
+    if (numA && numB) return Number(ia) > Number(ib);
+    if (numA !== numB) return !numA;
+    return ia > ib;
   }
   return false;
 }
@@ -46,9 +78,17 @@ export default function SettingsView({
 
   // 进入设置页时读取应用版本（用于关于卡片）
   useEffect(() => {
+    let cancelled = false;
     void getAppVersion()
-      .then(setAppVersion)
-      .catch(() => setAppVersion(""));
+      .then((ver) => {
+        if (!cancelled) setAppVersion(ver);
+      })
+      .catch(() => {
+        if (!cancelled) setAppVersion("");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 主题由 App.tsx 全局统一应用到根元素 data-theme。

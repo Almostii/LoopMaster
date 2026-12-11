@@ -159,6 +159,9 @@ function App() {
   // 进程可执行路径 -> 图标 data URI 缓存，打开来源 Picker 时按需加载。
   // 不用 PID 作 key，因为进程重启后 PID 会变化。
   const [procIconMap, setProcIconMap] = useState<Record<string, string | null>>({});
+  const procIconMapRef = useRef(procIconMap);
+  procIconMapRef.current = procIconMap;
+  const iconReqSeqRef = useRef(0);
   // 侧边栏状态 (默认收起, 向窗口内弹出, 不遮挡 sources)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [activeView, setActiveView] = useState<string>("router");
@@ -222,19 +225,9 @@ function App() {
 
   const wires = useMemo(() => computeWires(route), [route]);
 
-  // 侧边栏菜单(占位骨架, 待确认实际页面后再调整顺序/标签)
+  // 侧边栏菜单：移除未实现的“首页”占位项，仅保留可用功能视图。
   const sidebarTopItems: SidebarItem[] = useMemo(
     () => [
-      {
-        key: "home",
-        label: "首页",
-        icon: (
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M3 11l9-8 9 8" />
-            <path d="M5 10v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V10" />
-          </svg>
-        ),
-      },
       {
         key: "router",
         label: "音频路由",
@@ -555,25 +548,32 @@ function App() {
   }
 
   /** 为进程并行加载应用图标（data URI），供 Picker 和 SourceCard 使用。
-   *  同时从已保存的 source.executable_path 与当前活跃的音频进程加载，
-   *  这样即使进程当前没在播放声音，配置里有的路径也能显示图标。 */
+   *  仅拉取缓存中尚不存在的路径，并通过请求代次防并发乱序覆盖，增量合并结果。 */
   async function loadProcessIcons() {
+    const seq = ++iconReqSeqRef.current;
     try {
       const procs = await listAudioProcesses();
+      if (seq !== iconReqSeqRef.current) return;
       const procPaths = procs
         .filter((p) => p.executable_path)
         .map((p) => p.executable_path!);
       const sourcePaths = route.sources
         .filter((s) => s.executable_path)
         .map((s) => s.executable_path!);
-      const paths = Array.from(new Set([...procPaths, ...sourcePaths]));
+      const cached = procIconMapRef.current;
+      const missingPaths = Array.from(new Set([...procPaths, ...sourcePaths])).filter(
+        (path) => !(path in cached),
+      );
+      if (missingPaths.length === 0) return;
       const entries = await Promise.all(
-        paths.map(async (path) => {
+        missingPaths.map(async (path) => {
           const uri = await processIconDataUri(path);
           return [path, uri] as const;
         }),
       );
-      setProcIconMap(Object.fromEntries(entries));
+      if (seq !== iconReqSeqRef.current) return;
+      const patch = Object.fromEntries(entries);
+      setProcIconMap((prev) => ({ ...prev, ...patch }));
     } catch {
       /* 图标加载失败不影响主流程 */
     }

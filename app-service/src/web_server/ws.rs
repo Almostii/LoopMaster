@@ -50,6 +50,20 @@ use crate::web_server::monitor::MonitorService;
 const MAX_SEQ_CACHE: usize = 512;
 /// 监听信令消息大小上限（S2-1；SDP 实际数 KB，64KB 足够宽裕）。
 const MAX_MONITOR_MESSAGE_BYTES: usize = 65_536;
+/// 单帧 WebSocket 发送超时：避免半开死连接无限挂起写端。
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// 服务端心跳 Ping 间隔：及时探测静默断线的客户端。
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+async fn send_ws_message(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(message)).await,
+        Ok(Ok(()))
+    )
+}
 
 /// WebSocket 处理器所需共享状态。
 #[derive(Clone)]
@@ -121,17 +135,13 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
         "event": "initial_state",
         "data": build_initial_state(&state.hub),
     });
-    if sink
-        .send(Message::Text(initial.to_string().into()))
-        .await
-        .is_err()
-    {
+    if !send_ws_message(&mut sink, Message::Text(initial.to_string().into())).await {
         return;
     }
 
-    // 6.3 监听：本连接的 peer 归属 id 与监听下行事件通道（answer/ICE）。
+    // 6.3 监听与控制权限：配对模式下要求 permission == "control"，开放访问模式默认允许。
     let monitor_owner = state.monitor.new_owner();
-    let monitor_allowed = device
+    let control_allowed = device
         .as_ref()
         .map(|device| device.permission == "control")
         .unwrap_or(true); // 开放访问模式与现有控制权限一致（任务书 S2-3）
@@ -165,7 +175,7 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                         let Some(response) = handle_monitor_control(
                             &state,
                             monitor_owner,
-                            monitor_allowed,
+                            control_allowed,
                             control,
                             &mut seq_cache,
                             &monitor_event_tx,
@@ -178,7 +188,7 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                             break;
                         }
                     } else if let Some(response) =
-                        handle_control(&state.hub, text.as_str(), &mut seq_cache)
+                        handle_control(&state.hub, control_allowed, text.as_str(), &mut seq_cache)
                     {
                         if out_tx.send(Message::Text(response.into())).await.is_err() {
                             break;
@@ -192,11 +202,15 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
     };
 
     let writer = async {
+        let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 首次 tick 立即就绪，先消耗一次，等待完整间隔后再发首帧 Ping。
+        ping_interval.tick().await;
         loop {
             tokio::select! {
                 out = out_rx.recv() => match out {
                     Some(message) => {
-                        if sink.send(message).await.is_err() {
+                        if !send_ws_message(&mut sink, message).await {
                             break;
                         }
                     }
@@ -205,14 +219,14 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                 event = monitor_event_rx.recv() => {
                     // 事件通道关闭只意味着本连接的转发任务结束，不影响主循环。
                     if let Some(message) = event {
-                        if sink.send(message).await.is_err() {
+                        if !send_ws_message(&mut sink, message).await {
                             break;
                         }
                     }
                 },
                 frame = meter_rx.recv() => match frame {
                     Ok(data) => {
-                        if sink.send(Message::Binary(data.into())).await.is_err() {
+                        if !send_ws_message(&mut sink, Message::Binary(data.into())).await {
                             break;
                         }
                     }
@@ -230,11 +244,12 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                         "event": "initial_state",
                         "data": build_initial_state(&state.hub),
                     });
-                    if sink
-                        .send(Message::Text(snapshot.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                    if !send_ws_message(&mut sink, Message::Text(snapshot.to_string().into())).await {
+                        break;
+                    }
+                },
+                _ = ping_interval.tick() => {
+                    if !send_ws_message(&mut sink, Message::Ping(Vec::new().into())).await {
                         break;
                     }
                 },
@@ -245,12 +260,14 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                     }
                 } => {
                     // 设备被忘记/重置（配对模式）：立即关闭连接。
-                    let _ = sink
-                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    let _ = send_ws_message(
+                        &mut sink,
+                        Message::Close(Some(axum::extract::ws::CloseFrame {
                             code: 4001,
                             reason: "revoked".into(),
-                        })))
-                        .await;
+                        })),
+                    )
+                    .await;
                     break;
                 },
             }
@@ -627,7 +644,12 @@ impl SeqCache {
 }
 
 /// 处理一条上行控制消息，返回要回复的 JSON 文本；非 JSON 消息返回错误响应。
-fn handle_control(hub: &StateHub, text: &str, cache: &mut SeqCache) -> Option<String> {
+fn handle_control(
+    hub: &StateHub,
+    allowed: bool,
+    text: &str,
+    cache: &mut SeqCache,
+) -> Option<String> {
     let message: ControlMessage = match serde_json::from_str(text) {
         Ok(message) => message,
         Err(error) => {
@@ -642,6 +664,17 @@ fn handle_control(hub: &StateHub, text: &str, cache: &mut SeqCache) -> Option<St
     };
     if let Some(cached) = cache.get(&message.seq) {
         return Some(cached.clone());
+    }
+    if !allowed {
+        let response = json!({
+            "seq": message.seq,
+            "error": "rejected",
+            "code": "permission_required",
+            "message": "当前设备无控制权限"
+        })
+        .to_string();
+        cache.insert(message.seq, response.clone());
+        return Some(response);
     }
 
     let result = control_to_edit(&message)
@@ -927,21 +960,27 @@ fn build_meter_frame(hub: &StateHub) -> Vec<u8> {
 }
 
 /// 启动 meter 广播任务（`meter_hz` 为原型对比频率，默认 30）。
-pub fn spawn_meter_task(hub: Arc<StateHub>, meter_hz: u16) -> broadcast::Sender<Vec<u8>> {
+/// 无订阅者时跳过引擎统计轮询；返回 `(tx, JoinHandle)` 供服务关闭时显式中止。
+pub fn spawn_meter_task(
+    hub: Arc<StateHub>,
+    meter_hz: u16,
+) -> (broadcast::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (tx, _) = broadcast::channel(64);
     let task_tx = tx.clone();
     let hz = meter_hz.max(1);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(hz)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            if task_tx.receiver_count() == 0 {
+                continue;
+            }
             let frame = build_meter_frame(&hub);
-            // 无订阅者时 send 失败是预期的（广播通道保持打开，新连接仍能订阅）。
             let _ = task_tx.send(frame);
         }
     });
-    tx
+    (tx, handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,6 +1082,7 @@ mod tests {
         let mut cache = SeqCache::default();
         let ack = handle_control(
             &hub,
+            true,
             r#"{"seq":101,"action":"set_send_gain","data":{"send_id":"send_mic_to_master","gain_db":-3.0}}"#,
             &mut cache,
         )
@@ -1058,6 +1098,7 @@ mod tests {
         // 重复 seq：幂等，返回同一响应且不重复应用。
         let again = handle_control(
             &hub,
+            true,
             r#"{"seq":101,"action":"set_send_gain","data":{"send_id":"send_mic_to_master","gain_db":0.0}}"#,
             &mut cache,
         )
@@ -1071,12 +1112,36 @@ mod tests {
     }
 
     #[test]
+    fn control_requires_permission() {
+        let hub = temp_hub();
+        populate_graph(&hub);
+        let mut cache = SeqCache::default();
+        let response = handle_control(
+            &hub,
+            false,
+            r#"{"seq":11,"action":"set_send_gain","data":{"send_id":"send_mic_to_master","gain_db":0.0}}"#,
+            &mut cache,
+        )
+        .expect("应返回拒绝响应");
+        assert!(
+            response.contains(r#""code":"permission_required""#),
+            "{response}"
+        );
+        assert_eq!(
+            hub.route_snapshot().sends[0].gain_db(),
+            -6.0,
+            "无权限不得修改状态"
+        );
+    }
+
+    #[test]
     fn invalid_control_returns_error_without_mutation() {
         let hub = temp_hub();
         populate_graph(&hub);
         let mut cache = SeqCache::default();
         let response = handle_control(
             &hub,
+            true,
             r#"{"seq":7,"action":"set_send_gain","data":{"send_id":"missing","gain_db":-3.0}}"#,
             &mut cache,
         )

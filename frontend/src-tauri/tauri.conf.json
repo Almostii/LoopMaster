@@ -19,6 +19,7 @@
         "height": 700,
         "decorations": false,
         "transparent": false,
+        "visible": false,
         "dragDropEnabled": false,
         "backgroundColor": "#e5e7eb",
         "shadow": false

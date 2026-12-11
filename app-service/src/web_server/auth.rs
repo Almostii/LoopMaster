@@ -10,9 +10,13 @@
 //! - 设备被忘记/重置时，立即关闭其已建立的 `/ws` 连接（连接吊销）。
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static AUTH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,6 +102,8 @@ pub struct AuthState {
     rate: Mutex<RateLimit>,
     /// device_id → 已建立的 /ws 连接关闭通知（吊销时 try_send）。
     connections: Mutex<HashMap<String, Vec<tokio::sync::mpsc::Sender<()>>>>,
+    /// 磁盘写入互斥：防止并发配对/忘记设备写盘时互相覆盖临时文件。
+    persist_lock: Mutex<()>,
 }
 
 impl AuthState {
@@ -109,6 +115,7 @@ impl AuthState {
             devices: Mutex::new(devices),
             rate: Mutex::new(RateLimit::default()),
             connections: Mutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -328,16 +335,34 @@ impl AuthState {
     // ------------------------------------------------------------------
 
     fn persist(&self) -> Result<(), AuthError> {
-        let devices = self.devices.lock().expect("设备锁未中毒");
+        let snapshot = self
+            .devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let payload = serde_json::to_vec_pretty(&PersistedDevices {
             schema_version: 1,
-            devices: &devices,
+            devices: &snapshot,
         })
         .map_err(|e| AuthError::Persist(e.to_string()))?;
+        let _guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let path = trusted_devices_path(&self.config_path);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, payload).map_err(|e| AuthError::Persist(e.to_string()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| AuthError::Persist(e.to_string()))?;
+        let seq = AUTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        let tmp = path.with_file_name(tmp_name);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AuthError::Persist(err.to_string()));
+        }
         Ok(())
     }
 }
@@ -357,13 +382,28 @@ fn trusted_devices_path(config_path: &std::path::Path) -> PathBuf {
 
 fn load_devices(config_path: &std::path::Path) -> Result<Vec<TrustedDevice>, String> {
     let path = trusted_devices_path(config_path);
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
     #[derive(Deserialize)]
     struct Loaded {
         devices: Vec<TrustedDevice>,
     }
-    let loaded: Loaded = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(loaded.devices)
+    match serde_json::from_slice::<Loaded>(&bytes) {
+        Ok(loaded) => Ok(loaded.devices),
+        Err(err) => {
+            // 保留损坏文件副本，避免下次保存静默覆盖原始可信设备列表。
+            let backup = path.with_extension("json.corrupt.bak");
+            let _ = std::fs::copy(&path, &backup);
+            eprintln!(
+                "[auth] 可信设备文件解析失败（已备份至 {}）: {err}",
+                backup.display()
+            );
+            Err(err.to_string())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

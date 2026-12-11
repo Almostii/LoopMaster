@@ -101,7 +101,11 @@ export default function DeviceView() {
         // 仅展示防火墙放行状态，**不自动提权**：规则缺失/有遗留规则时由用户
         // 点「重新放行」显式授权（避免每次打开页面触发 UAC 与提权进程闪现）。
         if (id.network_enabled) {
-          void checkNetworkFirewall().then(setFirewall).catch(() => {});
+          void checkNetworkFirewall()
+            .then((fw) => {
+              if (!cancelled) setFirewall(fw);
+            })
+            .catch(() => {});
         }
       })
       .catch((e) => {
@@ -118,8 +122,6 @@ export default function DeviceView() {
   // 订阅节点上线/下线事件，实时更新列表
   useEffect(() => {
     let active = true;
-    let unlistenResolved: (() => void) | null = null;
-    let unlistenRemoved: (() => void) | null = null;
 
     void onNodeResolved((node) => {
       if (!active) return;
@@ -129,22 +131,25 @@ export default function DeviceView() {
         return [...prev, node];
       });
     }).then((un) => {
-      unlistenResolved = un;
+      if (!active) {
+        un();
+        return;
+      }
       unlistenRefs.current.push(un);
     });
     void onNodeRemoved((nodeId) => {
       if (!active) return;
       setNodes((prev) => prev.filter((n) => n.node_id !== nodeId));
     }).then((un) => {
-      unlistenRemoved = un;
+      if (!active) {
+        un();
+        return;
+      }
       unlistenRefs.current.push(un);
     });
 
     return () => {
       active = false;
-      // 立即移除已注册的监听；尚未 resolve 的由 unlistenRefs 兜底。
-      unlistenResolved?.();
-      unlistenRemoved?.();
       unlistenRefs.current.forEach((un) => un());
       unlistenRefs.current = [];
     };
@@ -165,17 +170,41 @@ export default function DeviceView() {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
 
-  // 配对倒计时：开启后每秒递减，到 0 自动隐藏。
+  // 配对倒计时：开启后每秒递减，到 0 自动停止定时器并关闭展示；
+  // 窗口开启期间每 3 秒刷新一次已配对设备与窗口状态，使手机扫码配对后自动入列。
   useEffect(() => {
-    if (!pairing) {
+    if (!pairing || pairing.expires_in_secs <= 0) {
       setPairingRemaining(0);
       return;
     }
+    let active = true;
     setPairingRemaining(pairing.expires_in_secs);
+    let ticks = 0;
     const timer = window.setInterval(() => {
-      setPairingRemaining((prev) => (prev > 0 ? prev - 1 : 0));
+      ticks += 1;
+      setPairingRemaining((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          return 0;
+        }
+        return prev - 1;
+      });
+      if (ticks % 3 === 0) {
+        void Promise.all([listTrustedDevices(), getPairingStatus()])
+          .then(([deviceList, status]) => {
+            if (!active) return;
+            setDevices(deviceList);
+            if (!status) {
+              setPairing(null);
+            }
+          })
+          .catch(() => {});
+      }
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [pairing]);
 
   // 刷新配对开关、可信设备与配对窗口状态。
@@ -185,16 +214,21 @@ export default function DeviceView() {
       setDevices([]);
       return;
     }
+    let cancelled = false;
     void Promise.all([getPairingRequired(), listTrustedDevices(), getPairingStatus()])
       .then(([required, deviceList, pairingStatus]) => {
+        if (cancelled) return;
         setRequirePairing(required);
         setDevices(deviceList);
         setPairing(pairingStatus);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setPairingError(e instanceof Error ? e.message : "读取配对状态失败。");
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => {
+      cancelled = true;
+    };
   }, [identity.network_enabled, identity.web_port]);
 
   async function handleTogglePairing(enabled: boolean) {
@@ -205,7 +239,8 @@ export default function DeviceView() {
       await setPairingRequired(enabled);
       setRequirePairing(enabled);
       if (!enabled) {
-        // 关闭配对：结束配对窗口并收起可信设备管理。
+        // 关闭配对：同步结束后端配对窗口并收起可信设备管理。
+        await stopPairing().catch(() => {});
         setPairing(null);
       }
     } catch (e) {
@@ -471,6 +506,14 @@ export default function DeviceView() {
               >
                 Web TCP {identity.web_port > 0 ? identity.web_port : "—"}{" "}
                 {firewall.web_rule_exists ? "已放行" : "未放行"}
+              </span>
+              <span
+                className={`device-firewall-badge ${
+                  firewall.webrtc_rule_exists ? "ok" : "warn"
+                }`}
+              >
+                WebRTC UDP{" "}
+                {firewall.webrtc_rule_exists ? "已放行" : "未放行"}
               </span>
               {!firewall.rule_exists && (
                 <button

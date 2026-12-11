@@ -27,7 +27,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
@@ -146,12 +146,15 @@ fn spawn_pipeline(
     ssrc: u32,
     reader: MonitorTapReader,
     bitrate_bps: u32,
+    service: Weak<MonitorService>,
+    peer_id: u64,
 ) -> PeerPipeline {
     let task = tokio::spawn(async move {
         let mut enc = match OpusEncoder::new(bitrate_bps) {
             Ok(enc) => enc,
             Err(e) => {
                 eprintln!("[monitor] Opus 编码器创建失败：{e}");
+                schedule_reclaim(service, peer_id);
                 return;
             }
         };
@@ -163,6 +166,10 @@ fn spawn_pipeline(
             if filled < frame.len() {
                 filled += reader.pop(&mut frame[filled..]);
                 if filled < frame.len() {
+                    if reader.is_closed() {
+                        eprintln!("[monitor] 抽头已关闭，结束 peer={peer_id} 编码任务");
+                        break;
+                    }
                     // FIFO 数据不足：短暂等待（丢旧 FIFO 保证永不阻塞）
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     continue;
@@ -173,7 +180,7 @@ fn spawn_pipeline(
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!("[monitor] Opus 编码失败：{e}");
-                    return;
+                    break;
                 }
             }
             let sample = RtcSample {
@@ -186,15 +193,26 @@ fn spawn_pipeline(
                 .await
             {
                 eprintln!("[monitor] 写轨失败（连接已关闭）：{e}");
-                return;
+                break;
             }
             encoded_frames += 1;
             if encoded_frames.is_multiple_of(500) {
                 eprintln!("[monitor] peer 已编码 {encoded_frames} 帧（10s）");
             }
         }
+        // 编码分支异常退出或旧引擎抽头关闭时自动回收 peer 槽位与 PC。
+        schedule_reclaim(service, peer_id);
     });
     PeerPipeline { task }
+}
+
+/// 异步触发 peer 回收（放到独立任务执行，避免在 pipeline 自身或 PC 回调内重入/自 abort）。
+fn schedule_reclaim(service: Weak<MonitorService>, peer_id: u64) {
+    if let Some(svc) = service.upgrade() {
+        tokio::spawn(async move {
+            svc.reclaim_peer(peer_id).await;
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +223,8 @@ struct PeerHandler {
     /// 下行 ICE 候选出口（webrtc_answer 之后浏览器仍可收到 trickle 候选）。
     ice_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<RTCIceCandidateInit>>>,
     gather_complete_tx: Sender<()>,
+    service: Weak<MonitorService>,
+    peer_id: u64,
 }
 
 #[async_trait::async_trait]
@@ -232,6 +252,12 @@ impl PeerConnectionEventHandler for PeerHandler {
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         eprintln!("[monitor] PC 状态: {state:?}");
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            schedule_reclaim(self.service.clone(), self.peer_id);
+        }
     }
 }
 
@@ -336,7 +362,7 @@ impl MonitorService {
     /// `ice_tx` 用于后续服务端 trickle 候选下发；协商前收到的浏览器候选
     /// 由调用方缓存并在协商完成后补投。
     pub async fn offer_peer(
-        &self,
+        self: &Arc<Self>,
         owner: u64,
         peer_id: u64,
         offer_sdp: String,
@@ -361,7 +387,9 @@ impl MonitorService {
         };
 
         let (gather_tx, mut gather_rx) = channel::<()>(1);
-        let pc = match build_peer_connection(ice_tx, gather_tx).await {
+        let weak_service = Arc::downgrade(self);
+        let pc = match build_peer_connection(ice_tx, gather_tx, weak_service.clone(), peer_id).await
+        {
             Ok(pc) => pc,
             Err(e) => {
                 // 创建 PC 失败：移除残留 peer 槽位，避免永久占用 MAX_MONITOR_PEERS 名额。
@@ -436,7 +464,14 @@ impl MonitorService {
                 .get_mut(&peer_id)
                 .filter(|peer| peer.owner == owner)
             {
-                peer.pipeline = Some(spawn_pipeline(track, ssrc, reader, bitrate_bps));
+                peer.pipeline = Some(spawn_pipeline(
+                    track,
+                    ssrc,
+                    reader,
+                    bitrate_bps,
+                    weak_service,
+                    peer_id,
+                ));
                 peer.pc = Some(Arc::clone(&pc));
                 true
             } else {
@@ -495,6 +530,14 @@ impl MonitorService {
         Ok(())
     }
 
+    /// 内部自动回收（PC 进入 Failed/Closed 或编码分支因抽头关闭/写轨失败退出时调用）。
+    async fn reclaim_peer(&self, peer_id: u64) {
+        let peer = self.lock().peers.remove(&peer_id);
+        if let Some(mut peer) = peer {
+            peer.close().await;
+        }
+    }
+
     /// 控制连接断开：回收该连接拥有的全部 peer（S2-2）。
     pub async fn close_owner(&self, owner: u64) {
         let ids: Vec<u64> = {
@@ -543,6 +586,8 @@ fn opus_codec() -> RTCRtpCodec {
 async fn build_peer_connection(
     ice_tx: tokio::sync::mpsc::UnboundedSender<RTCIceCandidateInit>,
     gather_tx: Sender<()>,
+    service: Weak<MonitorService>,
+    peer_id: u64,
 ) -> Result<Arc<dyn PeerConnection>, Box<dyn std::error::Error + Send + Sync>> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(
@@ -559,6 +604,8 @@ async fn build_peer_connection(
     let handler = Arc::new(PeerHandler {
         ice_tx: Mutex::new(Some(ice_tx)),
         gather_complete_tx: gather_tx,
+        service,
+        peer_id,
     });
     let pc: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
@@ -679,5 +726,14 @@ mod tests {
         assert_eq!(endpoint.subscriber_count(), 1);
         drop(r2);
         assert_eq!(endpoint.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn closing_tap_endpoint_signals_readers() {
+        let endpoint = loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap();
+        let reader = endpoint.subscribe();
+        assert!(!reader.is_closed());
+        endpoint.close();
+        assert!(reader.is_closed());
     }
 }

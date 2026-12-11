@@ -321,7 +321,7 @@ fn publish_transition(
     }
 }
 
-/// 收集路由图中全部稳定 endpoint ID（用于设备丢失/恢复事件）。
+/// 收集路由图中全部稳定本地设备 endpoint ID（用于设备丢失/恢复事件；跳过 VBAN 网络目标）。
 fn graph_endpoints(graph: &RouteGraph) -> Vec<EndpointId> {
     let mut endpoints = Vec::new();
     for source in &graph.sources {
@@ -330,6 +330,9 @@ fn graph_endpoints(graph: &RouteGraph) -> Vec<EndpointId> {
         }
     }
     for sink in &graph.sinks {
+        if sink.kind == loopmaster_audio_core::SinkKind::Vban {
+            continue;
+        }
         endpoints.push(sink.endpoint_id.clone());
     }
     endpoints
