@@ -379,6 +379,7 @@ mod tests {
             process_id: Some(1),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -398,6 +399,7 @@ mod tests {
             kind: loopmaster_audio_core::SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }
     }
 

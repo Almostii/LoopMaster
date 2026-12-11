@@ -465,6 +465,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "麦克风".into(),
         }))
         .unwrap();
@@ -480,6 +481,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }))
         .unwrap();
         hub.apply_route_edit(RouteEdit::SetSend(SendSpec::SourceToBus {
@@ -820,6 +822,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "E2E Loopback".into(),
         });
         graph.buses.push(BusSpec {
@@ -833,6 +836,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         });
         graph.sends.push(SendSpec::SourceToBus {
             id: loopmaster_audio_core::SendId("e2e_send".into()),
@@ -1333,6 +1337,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: name.into(),
             }))
             .unwrap();
@@ -1349,6 +1354,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }))
         .unwrap();
         for send_id in ["send_mic", "send_music"] {

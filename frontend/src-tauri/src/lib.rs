@@ -25,12 +25,13 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
 use loopmaster_app_service::{
-    AppConfig, AppSettings, ConfigError, DeviceCompatibility, DeviceFlow, DeviceModel,
-    DeviceRepository, DeviceStatus, EngineCommand, EngineService, ProcessRepository, RouteEditor,
-    ServiceError, ServiceEvent, StateHub,
+    rebind_graph_endpoints, AppConfig, AppSettings, ConfigError, DeviceCompatibility, DeviceFlow,
+    DeviceModel, DeviceRepository, DeviceStatus, EngineCommand, EngineService, ProcessRepository,
+    RebindReport, ReboundNodeKind, RouteEdit, RouteEditor, ServiceError, ServiceEvent, StateHub,
 };
 use loopmaster_audio_core::{
-    EndpointId, RouteGraph, RouteGraphError, SendId, SendSpec, SinkKind, SourceId, SourceKind,
+    EndpointId, RouteGraph, RouteGraphError, SendId, SendSpec, SinkId, SinkKind, SourceId,
+    SourceKind,
 };
 use loopmaster_audio_windows::{AudioEngineState, AudioEngineStats, AudioEngineStatus};
 
@@ -91,10 +92,10 @@ fn ensure_engine(app: &tauri::AppHandle, state: &AppState) -> Result<bool, Servi
     Ok(true)
 }
 
-fn validate_graph_endpoints(graph: &RouteGraph) -> Result<(), ServiceErrorBrief> {
-    let repository = DeviceRepository::new().map_err(service_error_brief)?;
-    let devices = repository.list_devices().map_err(service_error_brief)?;
-
+fn validate_graph_endpoints_with_devices(
+    graph: &RouteGraph,
+    devices: &[DeviceModel],
+) -> Result<(), ServiceErrorBrief> {
     for source in &graph.sources {
         let expected = match source.kind {
             SourceKind::DeviceCapture => Some(DeviceFlow::Capture),
@@ -108,7 +109,7 @@ fn validate_graph_endpoints(graph: &RouteGraph) -> Result<(), ServiceErrorBrief>
                     format!("音源“{}”缺少 endpoint ID", source.display_name),
                 )
             })?;
-            validate_endpoint(&devices, endpoint, expected, &source.display_name)?;
+            validate_endpoint(devices, endpoint, expected, &source.display_name)?;
         }
     }
     for sink in &graph.sinks {
@@ -116,7 +117,7 @@ fn validate_graph_endpoints(graph: &RouteGraph) -> Result<(), ServiceErrorBrief>
             continue;
         }
         validate_endpoint(
-            &devices,
+            devices,
             &sink.endpoint_id,
             DeviceFlow::Render,
             &sink.display_name,
@@ -125,12 +126,44 @@ fn validate_graph_endpoints(graph: &RouteGraph) -> Result<(), ServiceErrorBrief>
     Ok(())
 }
 
-fn validate_endpoint(
-    devices: &[DeviceModel],
+fn emit_rebound_event(app: &tauri::AppHandle, report: &RebindReport) {
+    if report.rebound.is_empty() {
+        return;
+    }
+    let items: Vec<serde_json::Value> = report
+        .rebound
+        .iter()
+        .map(|item| {
+            log_line(&format!(
+                "endpoint-rebind: 已自动重绑 {:?} '{}' ({} -> {}, 设备名: '{}')",
+                item.node_kind,
+                item.node_id,
+                item.old_endpoint_id.0,
+                item.new_endpoint_id.0,
+                item.new_device_name
+            ));
+            serde_json::json!({
+                "node_kind": match item.node_kind {
+                    ReboundNodeKind::Source => "source",
+                    ReboundNodeKind::Sink => "external",
+                },
+                "node_id": item.node_id,
+                "display_name": item.display_name,
+                "old_endpoint_id": item.old_endpoint_id.0,
+                "new_endpoint_id": item.new_endpoint_id.0,
+                "new_device_name": item.new_device_name,
+            })
+        })
+        .collect();
+    let _ = app.emit("devices-rebound", serde_json::json!({ "items": items }));
+}
+
+fn validate_endpoint<'a>(
+    devices: &'a [DeviceModel],
     endpoint: &EndpointId,
     expected: DeviceFlow,
     display_name: &str,
-) -> Result<(), ServiceErrorBrief> {
+) -> Result<&'a DeviceModel, ServiceErrorBrief> {
     let device = devices
         .iter()
         .find(|device| device.id == *endpoint)
@@ -161,7 +194,7 @@ fn validate_endpoint(
             format!("设备“{display_name}”与当前音频格式不兼容"),
         ));
     }
-    Ok(())
+    Ok(device)
 }
 
 fn forward_event(app: &tauri::AppHandle, event: ServiceEvent) {
@@ -306,8 +339,16 @@ fn start_engine(
     log_line("start_engine: 收到启动引擎命令");
     let _operation = state.route_operation();
     {
-        let editor = state.editor();
-        validate_graph_endpoints(editor.draft())?;
+        let repository = DeviceRepository::new().map_err(service_error_brief)?;
+        let devices = repository.list_devices().map_err(service_error_brief)?;
+        let mut graph = state.editor().draft().clone();
+        let report = rebind_graph_endpoints(&mut graph, &devices);
+        if report.changed() {
+            state.replace_editor(RouteEditor::new(graph.clone()));
+            let _ = persist_config(&state);
+            emit_rebound_event(&app, &report);
+        }
+        validate_graph_endpoints_with_devices(&graph, &devices)?;
     }
     stop_network_bridge(&state);
     if let Some(old) = state.take_engine() {
@@ -423,7 +464,7 @@ fn apply_request_to_editor(
         } => {
             let repository = DeviceRepository::new().map_err(service_error_brief)?;
             let devices = repository.list_devices().map_err(service_error_brief)?;
-            validate_endpoint(
+            let device = validate_endpoint(
                 &devices,
                 &EndpointId(endpoint_id.clone()),
                 DeviceFlow::Capture,
@@ -434,8 +475,88 @@ fn apply_request_to_editor(
                 old_source_id,
                 new_source_id,
                 endpoint_id,
+                &device.name,
                 display_name,
             )
+        }
+        RouteEditRequest::RebindSourceDevice {
+            id,
+            kind,
+            endpoint_id,
+            device_name,
+        } => {
+            let (source_kind, expected_flow) = match kind.as_str() {
+                "device_capture" => (SourceKind::DeviceCapture, DeviceFlow::Capture),
+                "device_loopback" => (SourceKind::DeviceLoopback, DeviceFlow::Render),
+                other => {
+                    return Err(ServiceErrorBrief::graph(format!(
+                        "硬件音源重绑不支持的类型: {other}"
+                    )))
+                }
+            };
+            let repository = DeviceRepository::new().map_err(service_error_brief)?;
+            let devices = repository.list_devices().map_err(service_error_brief)?;
+            let device = validate_endpoint(
+                &devices,
+                &EndpointId(endpoint_id.clone()),
+                expected_flow,
+                device_name,
+            )?;
+            let next_display_name = editor
+                .draft()
+                .sources
+                .iter()
+                .find(|s| s.id.0 == *id)
+                .and_then(|s| {
+                    let is_custom_alias = s
+                        .device_name
+                        .as_deref()
+                        .is_some_and(|old| !s.display_name.trim().eq_ignore_ascii_case(old.trim()));
+                    (!is_custom_alias).then(|| device.name.clone())
+                });
+            editor
+                .apply(RouteEdit::RebindSourceDevice {
+                    source_id: SourceId(id.clone()),
+                    kind: source_kind,
+                    endpoint_id: device.id.clone(),
+                    device_name: device.name.clone(),
+                    display_name: next_display_name,
+                })
+                .map_err(|e| ServiceErrorBrief::graph(e.to_string()))
+        }
+        RouteEditRequest::RebindExternalOutputDevice {
+            id,
+            endpoint_id,
+            device_name,
+        } => {
+            let repository = DeviceRepository::new().map_err(service_error_brief)?;
+            let devices = repository.list_devices().map_err(service_error_brief)?;
+            let device = validate_endpoint(
+                &devices,
+                &EndpointId(endpoint_id.clone()),
+                DeviceFlow::Render,
+                device_name,
+            )?;
+            let next_display_name = editor
+                .draft()
+                .sinks
+                .iter()
+                .find(|s| s.id.0 == *id)
+                .and_then(|s| {
+                    let is_custom_alias = s
+                        .device_name
+                        .as_deref()
+                        .is_some_and(|old| !s.display_name.trim().eq_ignore_ascii_case(old.trim()));
+                    (!is_custom_alias).then(|| device.name.clone())
+                });
+            editor
+                .apply(RouteEdit::RebindSinkDevice {
+                    sink_id: SinkId(id.clone()),
+                    endpoint_id: device.id.clone(),
+                    device_name: device.name.clone(),
+                    display_name: next_display_name,
+                })
+                .map_err(|e| ServiceErrorBrief::graph(e.to_string()))
         }
         RouteEditRequest::AddSource {
             kind,
@@ -450,13 +571,40 @@ fn apply_request_to_editor(
             };
             let repository = DeviceRepository::new().map_err(service_error_brief)?;
             let devices = repository.list_devices().map_err(service_error_brief)?;
-            validate_endpoint(
+            let device = validate_endpoint(
                 &devices,
                 &EndpointId(endpoint_id.clone()),
                 expected,
                 display_name,
             )?;
-            let edit = request_to_route_edit(request.clone()).map_err(ServiceErrorBrief::graph)?;
+            let mut edit =
+                request_to_route_edit(request.clone()).map_err(ServiceErrorBrief::graph)?;
+            if let RouteEdit::AddSource(ref mut spec) = edit {
+                spec.device_name = Some(device.name.clone());
+            }
+            editor
+                .apply(edit)
+                .map_err(|e| ServiceErrorBrief::graph(e.to_string()))
+        }
+        RouteEditRequest::AddExternalOutput {
+            endpoint_id,
+            display_name,
+            kind,
+            ..
+        } if kind.as_deref() != Some("vban") => {
+            let repository = DeviceRepository::new().map_err(service_error_brief)?;
+            let devices = repository.list_devices().map_err(service_error_brief)?;
+            let device = validate_endpoint(
+                &devices,
+                &EndpointId(endpoint_id.clone()),
+                DeviceFlow::Render,
+                display_name,
+            )?;
+            let mut edit =
+                request_to_route_edit(request.clone()).map_err(ServiceErrorBrief::graph)?;
+            if let RouteEdit::AddSink(ref mut spec) = edit {
+                spec.device_name = Some(device.name.clone());
+            }
             editor
                 .apply(edit)
                 .map_err(|e| ServiceErrorBrief::graph(e.to_string()))
@@ -475,6 +623,7 @@ fn replace_process_source_with_device(
     old_source_id: &str,
     new_source_id: &str,
     endpoint_id: &str,
+    device_name: &str,
     display_name: &str,
 ) -> Result<(), ServiceErrorBrief> {
     let mut graph = editor.draft().clone();
@@ -493,6 +642,7 @@ fn replace_process_source_with_device(
     source.endpoint_id = Some(EndpointId(endpoint_id.to_owned()));
     source.process_id = None;
     source.executable_path = None;
+    source.device_name = Some(device_name.to_owned());
     source.display_name = display_name.to_owned();
     for send in &mut graph.sends {
         if let SendSpec::SourceToBus { source_id, .. } = send {
@@ -582,13 +732,27 @@ pub(crate) fn persist_config(state: &AppState) -> Result<(), ServiceErrorBrief> 
 }
 
 #[tauri::command]
-fn load_config(state: tauri::State<'_, Arc<AppState>>) -> Result<bool, ServiceErrorBrief> {
-    let config = match AppConfig::load_from(state.config_path()) {
+fn load_config(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<bool, ServiceErrorBrief> {
+    let mut config = match AppConfig::load_from(state.config_path()) {
         Ok(config) => config,
         Err(ConfigError::NotFound(_)) => return Ok(false),
         Err(e) => return Err(config_error_brief(e)),
     };
+    let report = match DeviceRepository::new().and_then(|repo| repo.list_devices()) {
+        Ok(devices) => rebind_graph_endpoints(&mut config.graph, &devices),
+        Err(err) => {
+            log_line(&format!("load_config: 设备枚举失败，跳过自动重绑: {err}"));
+            RebindReport::default()
+        }
+    };
     state.replace_editor(RouteEditor::new(config.graph));
+    if report.changed() {
+        let _ = persist_config(&state);
+        emit_rebound_event(&app, &report);
+    }
     Ok(true)
 }
 
@@ -862,6 +1026,7 @@ mod tests {
                 process_id: Some(42),
                 executable_path: Some("C:/app-a.exe".into()),
                 stream_name: None,
+                device_name: None,
                 display_name: "应用 A".into(),
             }],
             buses: vec![BusSpec {
@@ -875,6 +1040,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1108,6 +1274,7 @@ mod tests {
             "src-device",
             "capture-endpoint",
             "虚拟麦克风",
+            "虚拟麦克风",
         )
         .unwrap();
 
@@ -1146,6 +1313,7 @@ mod tests {
             "missing",
             "src-device",
             "capture-endpoint",
+            "虚拟麦克风",
             "虚拟麦克风",
         )
         .is_err());

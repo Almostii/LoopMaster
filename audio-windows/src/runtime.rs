@@ -1762,6 +1762,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: format!("Source {index}"),
             })
             .collect::<Vec<_>>();
@@ -1778,6 +1779,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1834,6 +1836,7 @@ mod tests {
                 process_id: Some(1234),
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "process".into(),
             }],
             buses: vec![BusSpec {
@@ -1847,6 +1850,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1881,6 +1885,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "process".into(),
             }],
             buses: vec![BusSpec {
@@ -1894,6 +1899,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1933,6 +1939,7 @@ mod tests {
                 process_id: Some(1234),
                 executable_path: Some("C:/process-1.exe".into()),
                 stream_name: None,
+                device_name: None,
                 display_name: "process-1".into(),
             }],
             buses: vec![BusSpec {
@@ -1946,6 +1953,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {

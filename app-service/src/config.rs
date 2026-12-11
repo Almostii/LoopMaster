@@ -330,6 +330,7 @@ mod v2_tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "Source".into(),
             }],
             buses: vec![BusSpec {
@@ -343,6 +344,7 @@ mod v2_tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -506,6 +508,7 @@ mod v2_tests {
             kind: SinkKind::Vban,
             stream_name: Some("Stream1".into()),
             remote_addr: Some("192.168.1.20:6980".into()),
+            device_name: None,
         });
         let mut config = AppConfig::new(g);
         config.mark_missing_endpoints(&[
@@ -527,6 +530,7 @@ mod v2_tests {
             kind: K::Vban,
             stream_name: Some("Out".into()),
             remote_addr: Some("192.168.1.100:6980".into()),
+            device_name: None,
         };
         let json = serde_json::to_string(&vban).unwrap();
         let round: SinkSpec = serde_json::from_str(&json).unwrap();

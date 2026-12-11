@@ -133,6 +133,8 @@ function App() {
     addSourceFromDevice,
     addVbanSource,
     switchProcessSourceToDevice,
+    rebindSourceDevice,
+    rebindExternalOutputDevice,
     addOutputChannel,
     addExternalOutput,
     addVbanExternalOutput,
@@ -361,7 +363,56 @@ function App() {
     networkNodePickerGroup,
   ];
 
-  const externalGroups: PickerGroup[] = [
+  const hardwareSourceRebindGroups: PickerGroup[] = [
+    {
+      title: "麦克风 / 输入设备 (Microphone)",
+      options: captureDevices
+        .filter((d) => d.category === "input_mic")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <MicIcon />,
+        })),
+    },
+    {
+      title: "回环输入设备 (Capture)",
+      options: captureDevices
+        .filter((d) => d.category === "input_loopback")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <LoopbackIcon />,
+        })),
+    },
+    {
+      title: "虚拟设备 (Virtual Device)",
+      options: captureDevices
+        .filter((d) => d.category === "input_virtual")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <VirtualIcon />,
+        })),
+    },
+    {
+      title: "播放设备回环 (Render Loopback)",
+      options: renderDevices.map((d) => ({
+        value: d.id,
+        label: d.name,
+        hint: deviceAvailabilityLabel(d),
+        disabled: !isDeviceSelectable(d),
+        icon: <LoopbackIcon />,
+      })),
+    },
+  ];
+
+  const hardwareExternalRebindGroups: PickerGroup[] = [
     {
       title: "物理输出 (External Outputs)",
       options: renderDevices.map((d) => ({
@@ -371,6 +422,10 @@ function App() {
         disabled: !isDeviceSelectable(d),
       })),
     },
+  ];
+
+  const externalGroups: PickerGroup[] = [
+    ...hardwareExternalRebindGroups,
     networkNodePickerGroup,
   ];
 
@@ -379,6 +434,13 @@ function App() {
     for (const d of renderDevices) m.set(d.id, d);
     return m;
   }, [renderDevices]);
+
+  const sourceDeviceById = useMemo(() => {
+    const m = new Map<string, (typeof captureDevices)[number]>();
+    for (const d of captureDevices) m.set(d.id, d);
+    for (const d of renderDevices) m.set(d.id, d);
+    return m;
+  }, [captureDevices, renderDevices]);
 
   // ---------- 连线交互 ----------
 
@@ -654,6 +716,7 @@ function App() {
                   <SourceCard
                     key={s.id}
                     source={s}
+                    device={s.endpoint_id ? sourceDeviceById.get(s.endpoint_id) : undefined}
                     route={route}
                     meterL={ml}
                     meterR={mr}
@@ -661,7 +724,15 @@ function App() {
                     isOn={isSourceEnabled(route, s.id)}
                     isSelected={selectedCard?.type === "source" && selectedCard.id === s.id}
                     silentHint={switchableProcessSources.get(s.id)?.candidates ?? null}
+                    rebindGroups={hardwareSourceRebindGroups}
                     onSwitchToDevice={(device) => void switchProcessSourceToDevice(s.id, device)}
+                    onRebindDevice={(deviceId) => {
+                      const target = sourceDeviceById.get(deviceId);
+                      if (target && isDeviceSelectable(target)) {
+                        void rebindSourceDevice(s.id, target, sourceKindForDevice(target));
+                      }
+                    }}
+                    onOpenRebind={() => void refreshDevices()}
                     onToggle={handleToggleSource}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, m) => void setSendMuted(sendId, m)}
@@ -735,6 +806,14 @@ function App() {
                     meterR={mr}
                     isOn={isExternalEnabled(route, ext.id)}
                     isSelected={selectedCard?.type === "external" && selectedCard.id === ext.id}
+                    rebindGroups={hardwareExternalRebindGroups}
+                    onRebindDevice={(deviceId) => {
+                      const target = deviceById.get(deviceId);
+                      if (target && isDeviceSelectable(target)) {
+                        void rebindExternalOutputDevice(ext.id, target);
+                      }
+                    }}
+                    onOpenRebind={() => void refreshDevices()}
                     onToggle={handleToggleExternal}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, muted) => void setSendMuted(sendId, muted)}

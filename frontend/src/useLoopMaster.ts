@@ -12,6 +12,7 @@ import {
   loadConfig,
   onDeviceLost,
   onDeviceRestored,
+  onDevicesRebound,
   onEngineStateChanged,
   onEngineStatsChanged,
   onNodeRemoved,
@@ -171,6 +172,8 @@ export function useLoopMaster() {
     "remove_send",
     "set_send_channel_map",
     "replace_process_source_with_device",
+    "rebind_source_device",
+    "rebind_external_output_device",
   ]);
 
   // send 级热更新（enabled/muted/gain）：直接下发给运行中的引擎，不需重启，
@@ -707,6 +710,43 @@ function cleanProcessName(name: string): string {
     [runEdit],
   );
 
+  /** 手动重新绑定硬件音源的 WASAPI endpoint，保留全部连线、增益、静音与通道映射。 */
+  const rebindSourceDevice = useCallback(
+    async (
+      sourceId: string,
+      device: DeviceBrief,
+      kind: "device_capture" | "device_loopback",
+    ) => {
+      await runEdit(
+        {
+          op: "rebind_source_device",
+          id: sourceId,
+          kind,
+          endpoint_id: device.id,
+          device_name: device.name,
+        },
+        `已重新绑定音源为「${device.name}」并保留全部连线参数`,
+      );
+    },
+    [runEdit],
+  );
+
+  /** 手动重新绑定硬件外部输出的 WASAPI endpoint，保留全部连线、增益、静音与通道映射。 */
+  const rebindExternalOutputDevice = useCallback(
+    async (externalId: string, device: DeviceBrief) => {
+      await runEdit(
+        {
+          op: "rebind_external_output_device",
+          id: externalId,
+          endpoint_id: device.id,
+          device_name: device.name,
+        },
+        `已重新绑定输出为「${device.name}」并保留全部连线参数`,
+      );
+    },
+    [runEdit],
+  );
+
   // ---------- 事件订阅 ----------
 
   useEffect(() => {
@@ -778,6 +818,22 @@ function cleanProcessName(name: string): string {
     register(
       onDeviceRestored((endpointId) => {
         if (active) setNotice({ text: `设备已恢复：${endpointId}`, kind: "info" });
+      }),
+    );
+    register(
+      onDevicesRebound((items) => {
+        if (!active || items.length === 0) return;
+        const preview = items
+          .slice(0, 2)
+          .map((item) => item.display_name)
+          .join("、");
+        const suffix = items.length > 2 ? ` 等 ${items.length} 个设备` : "";
+        setNotice({
+          text: `已自动重绑硬件设备：${preview}${suffix}`,
+          kind: "info",
+        });
+        void refreshDevices();
+        void refreshRoute();
       }),
     );
     register(
@@ -970,6 +1026,8 @@ function cleanProcessName(name: string): string {
     addSourceFromDevice,
     addVbanSource,
     switchProcessSourceToDevice,
+    rebindSourceDevice,
+    rebindExternalOutputDevice,
     addOutputChannel,
     addExternalOutput,
     addVbanExternalOutput,

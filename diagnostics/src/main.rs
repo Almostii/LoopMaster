@@ -177,6 +177,7 @@ fn run_engine_test(capture_id: &str, render_id: &str, seconds: u64, allow_recove
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "capture".to_owned(),
         }],
         buses: vec![BusSpec {
@@ -190,6 +191,7 @@ fn run_engine_test(capture_id: &str, render_id: &str, seconds: u64, allow_recove
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }],
         sends: vec![
             SendSpec::SourceToBus {
@@ -228,6 +230,7 @@ fn run_process_engine_test(pid: u32, render_id: &str, seconds: u64) -> ! {
             process_id: Some(pid),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: format!("process:{pid}"),
         }],
         buses: vec![BusSpec {
@@ -241,6 +244,7 @@ fn run_process_engine_test(pid: u32, render_id: &str, seconds: u64) -> ! {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }],
         sends: vec![
             SendSpec::SourceToBus {
@@ -275,6 +279,7 @@ fn run_loopback_engine_test(loopback_render_id: &str, sink_render_id: &str, seco
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "loopback".to_owned(),
         }],
         buses: vec![BusSpec {
@@ -288,6 +293,7 @@ fn run_loopback_engine_test(loopback_render_id: &str, sink_render_id: &str, seco
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }],
         sends: vec![
             SendSpec::SourceToBus {
@@ -399,6 +405,7 @@ fn run_update_test(pid: u32, render_id: &str, seconds: u64) -> ! {
             process_id: Some(pid),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: format!("process:{pid}"),
         }],
         buses: vec![BusSpec {
@@ -412,6 +419,7 @@ fn run_update_test(pid: u32, render_id: &str, seconds: u64) -> ! {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }],
         sends: vec![
             SendSpec::SourceToBus {
@@ -580,6 +588,7 @@ fn run_multi_sink_test(pid: u32, sink_a: &str, sink_b: &str, seconds: u64) -> ! 
             process_id: Some(pid),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: format!("process:{pid}"),
         }],
         buses: vec![BusSpec {
@@ -594,6 +603,7 @@ fn run_multi_sink_test(pid: u32, sink_a: &str, sink_b: &str, seconds: u64) -> ! 
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             },
             SinkSpec {
                 id: SinkId("sink-b".to_owned()),
@@ -602,6 +612,7 @@ fn run_multi_sink_test(pid: u32, sink_a: &str, sink_b: &str, seconds: u64) -> ! 
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             },
         ],
         sends: vec![
@@ -839,6 +850,7 @@ fn run_capture_render_test(
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "capture".to_owned(),
         }],
         buses: vec![BusSpec {
@@ -852,6 +864,7 @@ fn run_capture_render_test(
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }],
         sends: vec![
             SendSpec::SourceToBus {

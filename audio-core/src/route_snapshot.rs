@@ -36,6 +36,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -52,6 +53,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: Vec::new(),
         };

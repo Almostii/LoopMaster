@@ -118,6 +118,8 @@ pub(crate) struct SourceBrief {
     pub process_id: Option<u32>,
     #[serde(default)]
     pub executable_path: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -135,6 +137,8 @@ pub(crate) struct ExternalOutputBrief {
     pub kind: String,
     #[serde(default)]
     pub stream_name: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -267,6 +271,17 @@ pub(crate) enum RouteEditRequest {
         endpoint_id: String,
         display_name: String,
     },
+    RebindSourceDevice {
+        id: String,
+        kind: String,
+        endpoint_id: String,
+        device_name: String,
+    },
+    RebindExternalOutputDevice {
+        id: String,
+        endpoint_id: String,
+        device_name: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +404,7 @@ impl RouteProfileSnapshot {
                 endpoint_id: s.endpoint_id.as_ref().map(|e| e.0.clone()),
                 process_id: s.process_id,
                 executable_path: s.executable_path.clone(),
+                device_name: s.device_name.clone(),
             })
             .collect();
 
@@ -413,6 +429,7 @@ impl RouteProfileSnapshot {
                     SinkKind::Vban => "vban".to_owned(),
                 },
                 stream_name: s.stream_name.clone(),
+                device_name: s.device_name.clone(),
             })
             .collect();
 
@@ -554,8 +571,11 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
                 "vban" => SourceKind::Vban,
                 other => return Err(format!("未知 source 类型: {other}")),
             };
-            // 仅 VBAN 源携带 stream_name；设备/进程源恒为 None。
+            // 仅 VBAN 源携带 stream_name；硬件设备源记录 device_name 用于重启后安全重绑。
             let stream_name = (kind == SourceKind::Vban).then_some(stream_name).flatten();
+            let device_name =
+                matches!(kind, SourceKind::DeviceCapture | SourceKind::DeviceLoopback)
+                    .then(|| display_name.clone());
             RouteEdit::AddSource(SourceSpec {
                 id: SourceId(id),
                 kind,
@@ -563,6 +583,7 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
                 process_id,
                 executable_path,
                 stream_name,
+                device_name,
                 display_name,
             })
         }
@@ -581,6 +602,7 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
             remote_addr,
         } => {
             let is_vban = kind.as_deref() == Some("vban");
+            let device_name = (!is_vban).then(|| display_name.clone());
             RouteEdit::AddSink(SinkSpec {
                 id: SinkId(id),
                 endpoint_id: EndpointId(endpoint_id),
@@ -592,6 +614,7 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
                 },
                 stream_name: if is_vban { stream_name } else { None },
                 remote_addr: if is_vban { remote_addr } else { None },
+                device_name,
             })
         }
         RouteEditRequest::RemoveExternalOutput { id } => RouteEdit::RemoveSink(SinkId(id)),
@@ -644,8 +667,10 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
         RouteEditRequest::SetSourceName { .. }
         | RouteEditRequest::SetOutputChannelName { .. }
         | RouteEditRequest::SetExternalOutputName { .. }
-        | RouteEditRequest::ReplaceProcessSourceWithDevice { .. } => {
-            unreachable!("重命名/替换 op 应在 apply_route_edit 中提前处理")
+        | RouteEditRequest::ReplaceProcessSourceWithDevice { .. }
+        | RouteEditRequest::RebindSourceDevice { .. }
+        | RouteEditRequest::RebindExternalOutputDevice { .. } => {
+            unreachable!("重命名/替换/重绑 op 应在 apply_request_to_editor 中提前处理")
         }
     })
 }

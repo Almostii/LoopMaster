@@ -1,8 +1,8 @@
 //! 路由编辑：UI 暂存配置，提交后整体校验并冻结为不可变快照。
 
 use loopmaster_audio_core::{
-    BusId, BusSpec, RouteGraph, RouteGraphError, RouteGraphSnapshot, SendId, SendSpec, SinkId,
-    SinkSpec, SourceId, SourceSpec,
+    BusId, BusSpec, EndpointId, RouteGraph, RouteGraphError, RouteGraphSnapshot, SendId, SendSpec,
+    SinkId, SinkKind, SinkSpec, SourceId, SourceKind, SourceSpec,
 };
 
 /// 路由编辑操作：应用后整体校验，任何一步失败都不落盘。
@@ -40,6 +40,21 @@ pub enum RouteEdit {
     SetSourceProcessId {
         source_id: SourceId,
         process_id: Option<u32>,
+    },
+    /// 重新绑定硬件音源的 WASAPI endpoint，保留稳定 source_id 及全部连线/增益/静音/通道映射。
+    RebindSourceDevice {
+        source_id: SourceId,
+        kind: SourceKind,
+        endpoint_id: EndpointId,
+        device_name: String,
+        display_name: Option<String>,
+    },
+    /// 重新绑定硬件外部输出的 WASAPI endpoint，保留稳定 sink_id 及全部连线/增益/静音/通道映射。
+    RebindSinkDevice {
+        sink_id: SinkId,
+        endpoint_id: EndpointId,
+        device_name: String,
+        display_name: Option<String>,
     },
 }
 
@@ -178,6 +193,63 @@ impl RouteEditor {
                     .ok_or_else(|| RouteGraphError::MissingSource(source_id.0.clone()))?;
                 source.process_id = process_id;
             }
+            RouteEdit::RebindSourceDevice {
+                source_id,
+                kind,
+                endpoint_id,
+                device_name,
+                display_name,
+            } => {
+                let source = self
+                    .draft
+                    .sources
+                    .iter_mut()
+                    .find(|source| source.id == source_id)
+                    .ok_or_else(|| RouteGraphError::MissingSource(source_id.0.clone()))?;
+                if !matches!(
+                    source.kind,
+                    SourceKind::DeviceCapture | SourceKind::DeviceLoopback
+                ) || !matches!(kind, SourceKind::DeviceCapture | SourceKind::DeviceLoopback)
+                {
+                    return Err(RouteGraphError::InvalidNode(format!(
+                        "仅硬件设备音源支持重绑: {}",
+                        source_id.0
+                    )));
+                }
+                source.kind = kind;
+                source.endpoint_id = Some(endpoint_id);
+                source.process_id = None;
+                source.executable_path = None;
+                source.stream_name = None;
+                source.device_name = Some(device_name);
+                if let Some(name) = display_name {
+                    source.display_name = name;
+                }
+            }
+            RouteEdit::RebindSinkDevice {
+                sink_id,
+                endpoint_id,
+                device_name,
+                display_name,
+            } => {
+                let sink = self
+                    .draft
+                    .sinks
+                    .iter_mut()
+                    .find(|sink| sink.id == sink_id)
+                    .ok_or_else(|| RouteGraphError::MissingSink(sink_id.0.clone()))?;
+                if sink.kind != SinkKind::Device {
+                    return Err(RouteGraphError::InvalidNode(format!(
+                        "仅硬件输出设备支持重绑: {}",
+                        sink_id.0
+                    )));
+                }
+                sink.endpoint_id = endpoint_id;
+                sink.device_name = Some(device_name);
+                if let Some(name) = display_name {
+                    sink.display_name = name;
+                }
+            }
         }
         if let Err(error) = self.draft.validate() {
             self.draft = previous;
@@ -205,6 +277,7 @@ mod tests {
             process_id: Some(1),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -224,6 +297,7 @@ mod tests {
             kind: loopmaster_audio_core::SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }
     }
 
@@ -345,5 +419,74 @@ mod tests {
         let error = editor.apply(RouteEdit::AddBus(bus("mix"))).unwrap_err();
         assert_eq!(error, RouteGraphError::DuplicateBus("mix".into()));
         assert_eq!(editor.draft(), &before);
+    }
+
+    #[test]
+    fn rebind_device_preserves_sends_and_rejects_non_device_nodes() {
+        let mut g = graph();
+        g.sources[0].kind = SourceKind::DeviceCapture;
+        g.sources[0].endpoint_id = Some(EndpointId("old-cap".into()));
+        g.sources[0].process_id = None;
+        g.sources[0].device_name = Some("Loop-back 1/2 (3- Audient iD14)".into());
+        let mut editor = RouteEditor::new(g);
+
+        editor
+            .apply(RouteEdit::SetSendGain {
+                send_id: SendId("a-mix".into()),
+                gain_db: -4.5,
+            })
+            .unwrap();
+        editor
+            .apply(RouteEdit::SetSendMuted {
+                send_id: SendId("mix-out".into()),
+                muted: true,
+            })
+            .unwrap();
+
+        editor
+            .apply(RouteEdit::RebindSourceDevice {
+                source_id: SourceId("a".into()),
+                kind: SourceKind::DeviceCapture,
+                endpoint_id: EndpointId("new-cap".into()),
+                device_name: "Loop-back 1/2 (4- Audient iD14)".into(),
+                display_name: Some("Loop-back 1/2 (4- Audient iD14)".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            editor.draft().sources[0].endpoint_id,
+            Some(EndpointId("new-cap".into()))
+        );
+        assert_eq!(
+            editor.draft().sources[0].device_name.as_deref(),
+            Some("Loop-back 1/2 (4- Audient iD14)")
+        );
+        assert_eq!(editor.draft().sends[0].gain_db(), -4.5);
+
+        editor
+            .apply(RouteEdit::RebindSinkDevice {
+                sink_id: SinkId("out".into()),
+                endpoint_id: EndpointId("new-render".into()),
+                device_name: "Analogue 3/4 (4- Audient iD14)".into(),
+                display_name: None,
+            })
+            .unwrap();
+        assert_eq!(
+            editor.draft().sinks[0].endpoint_id,
+            EndpointId("new-render".into())
+        );
+        assert_eq!(editor.draft().sinks[0].display_name, "out");
+        assert!(editor.draft().sends[2].muted());
+
+        // ProcessLoopback source ("b") 不能走硬件设备重绑。
+        let err = editor
+            .apply(RouteEdit::RebindSourceDevice {
+                source_id: SourceId("b".into()),
+                kind: SourceKind::DeviceCapture,
+                endpoint_id: EndpointId("cap-x".into()),
+                device_name: "Mic".into(),
+                display_name: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, RouteGraphError::InvalidNode(_)));
     }
 }

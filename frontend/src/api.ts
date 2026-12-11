@@ -10,6 +10,7 @@ import type {
   NodeRemovedEvent,
   NodeResolvedEvent,
   ProcessBrief,
+  ReboundDeviceItem,
   RouteProfileSnapshot,
 } from "./types";
 import { isTauriRuntime } from "./runtime";
@@ -338,6 +339,7 @@ export interface RouteEditRequest {
   id?: string;
   kind?: string;
   display_name?: string;
+  device_name?: string;
   endpoint_id?: string | null;
   process_id?: number | null;
   executable_path?: string | null;
@@ -474,5 +476,15 @@ export function onStateRevisionChanged(
   if (!isTauriRuntime) return Promise.resolve(() => {});
   return listen<{ revision: number }>("state-revision-changed", (e) =>
     handler(e.payload.revision),
+  );
+}
+
+/** 硬件音频端点自动重绑事件：驱动重启后重建 GUID 时，已按安全唯一匹配更新为新 endpoint。 */
+export function onDevicesRebound(
+  handler: (items: ReboundDeviceItem[]) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime) return Promise.resolve(() => {});
+  return listen<{ items: ReboundDeviceItem[] }>("devices-rebound", (e) =>
+    handler(e.payload.items ?? []),
   );
 }

@@ -601,6 +601,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: Some("In".into()),
+                device_name: None,
                 display_name: "网络输入".into(),
             }],
             buses: vec![BusSpec {
@@ -614,6 +615,7 @@ mod tests {
                 kind: loopmaster_audio_core::SinkKind::Vban,
                 stream_name: Some("Out".into()),
                 remote_addr: Some("127.0.0.1:6999".into()),
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {

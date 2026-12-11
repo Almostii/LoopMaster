@@ -34,7 +34,12 @@ export default function PickerMenu({
   loading?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<{ top: number; left: number }>({
+  const [menuStyle, setMenuStyle] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight?: number;
+  }>({
     top: 0,
     left: 0,
   });
@@ -90,7 +95,21 @@ export default function PickerMenu({
     if (left + menuWidth > window.innerWidth - 16) {
       left = Math.max(16, window.innerWidth - menuWidth - 16);
     }
-    setMenuStyle({ top: rect.bottom + 4, left });
+    const spaceBelow = window.innerHeight - rect.bottom - 16;
+    const spaceAbove = rect.top - 16;
+    if (spaceBelow < 240 && spaceAbove > spaceBelow) {
+      setMenuStyle({
+        bottom: window.innerHeight - rect.top + 4,
+        left,
+        maxHeight: Math.max(140, Math.min(380, spaceAbove)),
+      });
+    } else {
+      setMenuStyle({
+        top: rect.bottom + 4,
+        left,
+        maxHeight: Math.max(140, Math.min(380, spaceBelow)),
+      });
+    }
   }
 
   function toggle() {
@@ -137,8 +156,10 @@ export default function PickerMenu({
       style={{
         position: "fixed",
         top: menuStyle.top,
+        bottom: menuStyle.bottom,
         left: menuStyle.left,
         right: "auto",
+        maxHeight: menuStyle.maxHeight,
       }}
     >
       {loading ? (

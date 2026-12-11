@@ -842,6 +842,70 @@ button:disabled {
 }
 .switch-hint-btn:hover { background: rgba(59, 130, 246, 0.28); }
 
+/* 不可用硬件设备重绑提示 */
+.node-card.is-unavailable {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.node-subtext.is-unavailable {
+  color: #dc2626;
+  font-weight: 500;
+}
+[data-theme="dark"] .node-subtext.is-unavailable {
+  color: #f87171;
+}
+.node-rebind-banner {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rebind-banner-title {
+  font-size: 10.5px;
+  color: #b91c1c;
+  line-height: 1.4;
+}
+[data-theme="dark"] .rebind-banner-title {
+  color: #fca5a5;
+}
+.rebind-btn {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.rebind-btn:hover {
+  background: rgba(239, 68, 68, 0.24);
+}
+[data-theme="dark"] .rebind-btn {
+  color: #fecaca;
+}
+.option-rebind-row {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.15));
+}
+.rebind-inline-btn {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-input, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.rebind-inline-btn:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
 .option-row {
   display: flex;
   align-items: center;
