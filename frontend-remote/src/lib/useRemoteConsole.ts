@@ -89,6 +89,7 @@ function forceStereoOpus(sdp: string): string {
     let params = m[2];
     if (!/(^|;)stereo=1/.test(params)) params += ";stereo=1";
     if (!/(^|;)sprop-stereo=1/.test(params)) params += ";sprop-stereo=1";
+    if (!/(^|;)maxaveragebitrate=/.test(params)) params += ";maxaveragebitrate=256000";
     lines[i] = `a=fmtp:${m[1]} ${params}`;
   }
   return lines.join("\r\n");

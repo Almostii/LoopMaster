@@ -39,8 +39,8 @@ use webrtc::runtime::{channel, Sender};
 
 /// Opus 静态 payload type（媒体引擎注册值，SDP 协商沿用）。
 pub const PAYLOAD_TYPE_OPUS: u8 = 111;
-/// 默认 Opus 码率（任务书 §4 候选值：96 kbps stereo）。
-pub const DEFAULT_OPUS_BITRATE_BPS: u32 = 96_000;
+/// 默认 Opus 码率（256 kbps stereo，兼顾局域网音乐监听音质与 ~32 KB/s 低带宽占用）。
+pub const DEFAULT_OPUS_BITRATE_BPS: u32 = 256_000;
 /// 全局并发监听上限（任务书 §4 候选值：2）。
 pub const MAX_MONITOR_PEERS: usize = 2;
 /// 协商完成前每个 peer 缓存的早期浏览器 ICE 候选上限，防止内存无限增长。
@@ -752,6 +752,7 @@ mod tests {
 
     #[test]
     fn encoder_produces_packets_and_dtx_stays_off() {
+        assert_eq!(DEFAULT_OPUS_BITRATE_BPS, 256_000);
         let mut enc = OpusEncoder::new(DEFAULT_OPUS_BITRATE_BPS).unwrap();
         let frame = vec![0.25f32; enc.frame_samples];
         let mut out = Vec::new();
