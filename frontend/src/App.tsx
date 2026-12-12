@@ -148,6 +148,7 @@ function App() {
     setSendEnabled,
     setSendMuted,
     setSendGain,
+    setSendChannelMap,
     renameSource,
     renameOutputChannel,
     renameExternalOutput,
@@ -736,6 +737,7 @@ function App() {
                     onToggle={handleToggleSource}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, m) => void setSendMuted(sendId, m)}
+                    onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameSource(id, name)}
                     onSelect={() => setSelectedCard({ type: "source", id: s.id })}
                   />
@@ -817,6 +819,7 @@ function App() {
                     onToggle={handleToggleExternal}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, muted) => void setSendMuted(sendId, muted)}
+                    onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameExternalOutput(id, name)}
                     onSelect={() => setSelectedCard({ type: "external", id: ext.id })}
                   />

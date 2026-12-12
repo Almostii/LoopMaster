@@ -3,7 +3,7 @@ import { formatDb, sendsForSource } from "../lib";
 import { DEVICE_STATUS_LABEL } from "../types";
 import type { DeviceBrief, RouteProfileSnapshot, SourceBrief } from "../types";
 import PickerMenu, { type PickerGroup } from "./PickerMenu";
-import { LoopToggle, VuMeter } from "./ui";
+import { ChannelMapEditor, LoopToggle, VuMeter } from "./ui";
 
 function stopProp(e: React.MouseEvent) {
   e.stopPropagation();
@@ -26,6 +26,7 @@ export default function SourceCard({
   onToggle,
   onSetGain,
   onSetMuted,
+  onSetChannelMap,
   onRename,
   onSelect,
 }: {
@@ -47,6 +48,7 @@ export default function SourceCard({
   onToggle: (sourceId: string, on: boolean) => void;
   onSetGain: (sendId: string, gainDb: number) => void;
   onSetMuted: (sendId: string, muted: boolean) => void;
+  onSetChannelMap: (sendId: string, channelMap: [number, number][]) => void;
   onRename: (sourceId: string, name: string) => void;
   onSelect: () => void;
 }) {
@@ -266,6 +268,10 @@ export default function SourceCard({
                     onChange={(e) => onSetMuted(send.id, e.target.checked)}
                   />
                 </div>
+                <ChannelMapEditor
+                  channelMap={send.channel_map}
+                  onChange={(next) => onSetChannelMap(send.id, next)}
+                />
               </div>
             )) : (
               <span className="option-hint">尚未连线，无法设置增益/静音</span>

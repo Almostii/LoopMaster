@@ -961,6 +961,40 @@ button:disabled {
   font-size: 10px;
   color: var(--text-secondary);
 }
+.channel-map-custom-tag {
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(25, 195, 195, 0.14);
+  color: var(--accent);
+}
+.channel-map-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.channel-map-pill {
+  font-size: 10px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-light);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  text-align: center;
+  white-space: nowrap;
+}
+.channel-map-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+.channel-map-pill.active {
+  border-color: var(--accent);
+  background: rgba(25, 195, 195, 0.15);
+  color: var(--accent);
+  font-weight: 600;
+}
 .channel-map-row {
   display: flex;
   align-items: center;
@@ -1888,6 +1922,66 @@ button:disabled {
   border: 1px dashed var(--accent);
   border-radius: 8px;
   background: var(--bg-card);
+}
+
+.direct-qr-box {
+  margin-bottom: 0;
+  border-style: solid;
+  border-color: var(--border-light);
+}
+
+.device-url-row,
+.direct-qr-url-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.device-copy-btn {
+  font-size: 11px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.device-copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.device-ip-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.device-ip-chip {
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.device-ip-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+
+.device-ip-chip.active {
+  border-color: var(--accent);
+  background: rgba(25, 195, 195, 0.14);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .pairing-qr {

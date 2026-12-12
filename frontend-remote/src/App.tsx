@@ -459,6 +459,20 @@ function ConsoleApp({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => v
         </button>
       </nav>
 
+      {monitor.status !== "idle" &&
+        (monitor.status !== "playing" || monitor.paused || monitor.diag.packets === 0) && (
+        <div className={`monitor-diag-bar ${monitor.status}`}>
+          <span>
+            链路: {monitor.diag.connState} / ICE: {monitor.diag.iceState} · 已收{" "}
+            {monitor.diag.packets} 包
+            {monitor.diag.audioLevel != null
+              ? ` · 音频电平 ${Math.round(monitor.diag.audioLevel * 100)}%`
+              : ""}
+            {monitor.paused ? " · 浏览器已暂停（请点上方“点按播放”）" : ""}
+          </span>
+        </div>
+      )}
+
       <section className="strip-shelf">
         {tab === "sources" ? (
           state.sources.length === 0 ? (

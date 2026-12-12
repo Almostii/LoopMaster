@@ -367,6 +367,21 @@ body {
   white-space: nowrap;
 }
 
+.monitor-diag-bar {
+  flex: none;
+  padding: 5px 14px;
+  font-size: 11px;
+  text-align: center;
+  color: var(--text-secondary);
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+}
+
+.monitor-diag-bar.failed {
+  color: var(--danger);
+}
+
 /* 移动端：头部元素收窄，避免挤压溢出 */
 @media (max-width: 480px) {
   .console-title {

@@ -139,8 +139,7 @@ pub(crate) fn spawn_monitor_tap_pump(state: Arc<AppState>) {
                 let count = handles.taps.len();
                 state.set_monitor_taps(handles.taps);
                 log_line(&format!("monitor-tap: 已注册 {count} 条 bus 监听抽头"));
-            }
-            if !running {
+            } else if !running {
                 state.clear_monitor_taps();
             }
         })

@@ -1003,21 +1003,27 @@ fn supervisor_worker(
             vban_source_producers,
             vban_sink_consumers,
         });
-        // 把监听抽头句柄发给 AudioEngine（供 Web 监听管线获取）。
-        let _ = monitor_tap_handles_tx.send(MonitorTapHandles {
-            taps: monitor_tap_handles,
-        });
         // 给 worker 组一个有界启动窗口；与 fail()/fail_windows() 共享 error 临界区
         // 再复核 session_stop，消除 TOCTOU 竞态（避免把已失败的 session 覆盖回 Running）。
         thread::sleep(Duration::from_millis(50));
-        {
+        let entered_running = {
             let mut err_slot = error.lock().unwrap_or_else(|p| p.into_inner());
             if !session_stop.load(Ordering::Acquire) && !engine_stop.load(Ordering::Acquire) {
                 *err_slot = None;
                 state.store(STATE_RUNNING, Ordering::Release);
                 // 会话稳定进入 Running：清零连续重连计数，避免长时运行累计耗尽额度。
                 consecutive_attempts = 0;
+                true
+            } else {
+                false
             }
+        };
+        if entered_running {
+            // 仅在状态已切换为 Running 后发布监听抽头句柄，避免 pump 线程在 50ms 启动窗口内
+            // 刚注册完抽头就被 `!running` 分支误清空。
+            let _ = monitor_tap_handles_tx.send(MonitorTapHandles {
+                taps: monitor_tap_handles,
+            });
         }
         while !engine_stop.load(Ordering::Acquire) && !session_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(10));

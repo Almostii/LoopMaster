@@ -1,4 +1,9 @@
 import { useEffect, useRef } from "react";
+import {
+  CHANNEL_MAP_PRESET_PAIRS,
+  detectChannelMapPreset,
+  type ChannelMapPreset,
+} from "../lib";
 
 /** Loopback 风格红/青胶囊 On-Off 开关 */
 export function LoopToggle({
@@ -139,11 +144,22 @@ export function VuMeter({
   );
 }
 
+const CHANNEL_MAP_PRESETS: Array<{
+  key: Exclude<ChannelMapPreset, "custom">;
+  label: string;
+  title: string;
+}> = [
+  { key: "stereo", label: "立体声", title: "默认直通：左→左、右→右" },
+  { key: "left_mono", label: "左→双声道", title: "左声道复制到左右双声道（单声道麦克风常用）" },
+  { key: "right_mono", label: "右→双声道", title: "右声道复制到左右双声道" },
+  { key: "swap", label: "交换 L/R", title: "左右声道互换" },
+];
+
 /**
- * 单条 send 的通道映射（channel map）编辑器。
+ * 单条 send 的立体声通道映射（channel map）选择器。
  *
- * `channelMap` 为 `[input, output]` 声道对的列表（空列表表示 identity 映射）。
- * 提供“交换 L/R”快捷操作，以及手动编辑映射项。所有变更通过 `onChange` 上报。
+ * 音频内核固定为 2 声道（0=L, 1=R），预设按钮严格产出合法映射对，
+ * 避免越界通道索引触发引擎启动失败。
  */
 export function ChannelMapEditor({
   channelMap,
@@ -152,63 +168,33 @@ export function ChannelMapEditor({
   channelMap: [number, number][];
   onChange: (next: [number, number][]) => void;
 }) {
-  // 默认展示 2 条映射（L->L, R->R），便于编辑；空映射也按此展开。
-  const rows: [number, number][] =
-    channelMap.length > 0
-      ? channelMap
-      : ([
-          [0, 0],
-          [1, 1],
-        ] as [number, number][]);
-
-  function update(index: number, which: "in" | "out", value: number) {
-    const next = rows.map((r) => [...r] as [number, number]);
-    next[index][which === "in" ? 0 : 1] = value;
-    onChange(next);
-  }
-
-  function swap() {
-    onChange(rows.map(([a, b]) => [b, a] as [number, number]));
-  }
+  const active = detectChannelMapPreset(channelMap);
 
   return (
     <div className="channel-map-editor">
       <div className="channel-map-head">
-        <span>通道映射 (In → Out)</span>
-        <button
-          type="button"
-          className="btn-mini"
-          title="交换左右声道"
-          onClick={(e) => {
-            e.stopPropagation();
-            swap();
-          }}
-        >
-          交换 L/R
-        </button>
+        <span>声道映射</span>
+        {active === "custom" && (
+          <span className="channel-map-custom-tag">自定义</span>
+        )}
       </div>
-      {rows.map(([a, b], i) => (
-        <div className="channel-map-row" key={i}>
-          <input
-            type="number"
-            min={0}
-            max={15}
-            value={a}
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => update(i, "in", Number(e.target.value))}
-          />
-          <span className="channel-map-arrow">→</span>
-          <input
-            type="number"
-            min={0}
-            max={15}
-            value={b}
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => update(i, "out", Number(e.target.value))}
-          />
-        </div>
-      ))}
-      <span className="option-hint">修改后需重启引擎生效（仅更新草稿）。</span>
+      <div className="channel-map-presets">
+        {CHANNEL_MAP_PRESETS.map((preset) => (
+          <button
+            key={preset.key}
+            type="button"
+            className={`channel-map-pill ${active === preset.key ? "active" : ""}`}
+            title={preset.title}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (active === preset.key) return;
+              onChange(CHANNEL_MAP_PRESET_PAIRS[preset.key]);
+            }}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
