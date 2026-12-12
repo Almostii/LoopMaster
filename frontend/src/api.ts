@@ -10,6 +10,7 @@ import type {
   NodeRemovedEvent,
   NodeResolvedEvent,
   ProcessBrief,
+  ReboundDeviceItem,
   RouteProfileSnapshot,
 } from "./types";
 import { isTauriRuntime } from "./runtime";
@@ -83,27 +84,33 @@ export function getNetworkNodes(): Promise<NetworkNodeBrief[]> {
 
 export interface FirewallCheckResult {
   port_available: boolean;
-  /** 两条规则（VBAN UDP + Web TCP）是否都已存在。 */
+  /** 三条规则（VBAN UDP + Web TCP + 监听媒体 WebRTC UDP）是否都已存在。 */
   rule_exists: boolean;
   /** VBAN（UDP 6980）入站规则是否存在。 */
   vban_rule_exists: boolean;
   /** Web 控制台（TCP）入站规则是否存在。 */
   web_rule_exists: boolean;
+  /** 监听媒体（WebRTC，程序级 UDP）入站规则是否存在。 */
+  webrtc_rule_exists: boolean;
   checked: boolean;
   message: string;
 }
 
-/** 检测网络功能所需的防火墙放行情况（VBAN UDP 6980 + Web 控制台 TCP）。 */
+/** 浏览器直开时的防火墙状态占位（不检测）。 */
+const emptyFirewallResult: FirewallCheckResult = {
+  port_available: true,
+  rule_exists: true,
+  vban_rule_exists: true,
+  web_rule_exists: true,
+  webrtc_rule_exists: true,
+  checked: false,
+  message: "",
+};
+
+/** 检测网络功能所需的防火墙放行情况（VBAN UDP 6980 + Web 控制台 TCP + 监听媒体 UDP）。 */
 export function checkNetworkFirewall(): Promise<FirewallCheckResult> {
   if (!isTauriRuntime) {
-    return Promise.resolve({
-      port_available: true,
-      rule_exists: true,
-      vban_rule_exists: true,
-      web_rule_exists: true,
-      checked: false,
-      message: "",
-    });
+    return Promise.resolve(emptyFirewallResult);
   }
   return invoke<FirewallCheckResult>("check_network_firewall");
 }
@@ -116,14 +123,7 @@ export function checkNetworkFirewall(): Promise<FirewallCheckResult> {
  */
 export function enableNetworkFirewall(): Promise<FirewallCheckResult> {
   if (!isTauriRuntime) {
-    return Promise.resolve({
-      port_available: true,
-      rule_exists: true,
-      vban_rule_exists: true,
-      web_rule_exists: true,
-      checked: false,
-      message: "",
-    });
+    return Promise.resolve(emptyFirewallResult);
   }
   return invoke<FirewallCheckResult>("enable_network_firewall");
 }
@@ -294,6 +294,22 @@ export function getAppVersion(): Promise<string> {
   return invoke<string>("get_app_version");
 }
 
+export interface LatestRelease {
+  /** 最新版本标签（如 "v1.2.1"）。 */
+  latest: string;
+  /** 对应的 Releases 页面地址。 */
+  page: string;
+}
+
+/**
+ * 探测 GitHub 公开仓库最新版本（经 Releases 页 302 跳转，不走 API 无限额）。
+ * 仅桌面壳可用；网络错误 / 限流时 reject 用户可读信息。
+ */
+export function checkLatestRelease(): Promise<LatestRelease> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<LatestRelease>("check_latest_release");
+}
+
 /** 返回当前引擎统计快照；引擎尚未创建或页面直开时返回零值。 */
 export function getEngineStats(): Promise<EngineStatsEvent> {
   if (!isTauriRuntime) return Promise.resolve(emptyEngineStats);
@@ -323,6 +339,7 @@ export interface RouteEditRequest {
   id?: string;
   kind?: string;
   display_name?: string;
+  device_name?: string;
   endpoint_id?: string | null;
   process_id?: number | null;
   executable_path?: string | null;
@@ -449,5 +466,25 @@ export function onProcessRestored(
   if (!isTauriRuntime) return Promise.resolve(() => {});
   return listen<{ source_id: string; process_id: number }>("process-restored", (e) =>
     handler(e.payload.source_id, e.payload.process_id),
+  );
+}
+
+/** 权威状态 revision 变化事件（含远程 Web 控制台等外部修改）。 */
+export function onStateRevisionChanged(
+  handler: (revision: number) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime) return Promise.resolve(() => {});
+  return listen<{ revision: number }>("state-revision-changed", (e) =>
+    handler(e.payload.revision),
+  );
+}
+
+/** 硬件音频端点自动重绑事件：驱动重启后重建 GUID 时，已按安全唯一匹配更新为新 endpoint。 */
+export function onDevicesRebound(
+  handler: (items: ReboundDeviceItem[]) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime) return Promise.resolve(() => {});
+  return listen<{ items: ReboundDeviceItem[] }>("devices-rebound", (e) =>
+    handler(e.payload.items ?? []),
   );
 }

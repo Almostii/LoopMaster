@@ -17,6 +17,7 @@ mod error;
 mod event;
 mod model;
 pub mod network;
+mod rebind;
 mod route;
 pub mod state;
 pub mod web_server;
@@ -35,6 +36,10 @@ pub use network::{
     NetworkDiscovery, NetworkEvent, NodeIdentity, NodeInfo, NodeMeta, VBanReceiveError,
     VBanReceiveStats, VBanReceiver, VBanSendError, VBanSender, VbanSinkBridge, VbanSourceBridge,
     CAPS_VBAN_AUDIO, CAPS_WEBRTC_MONITOR, VBAN_SERVICE_PORT, VBAN_SERVICE_TYPE,
+};
+pub use rebind::{
+    normalize_usb_device_name, rebind_graph_endpoints, should_sync_display_name, RebindReport,
+    ReboundEndpoint, ReboundNodeKind,
 };
 pub use route::{RouteEdit, RouteEditor};
 pub use state::{local_ipv4_addresses, AppSettings, NodeIdentityBrief, StateHub};

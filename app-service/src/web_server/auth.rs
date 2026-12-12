@@ -10,9 +10,13 @@
 //! - 设备被忘记/重置时，立即关闭其已建立的 `/ws` 连接（连接吊销）。
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static AUTH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,6 +102,8 @@ pub struct AuthState {
     rate: Mutex<RateLimit>,
     /// device_id → 已建立的 /ws 连接关闭通知（吊销时 try_send）。
     connections: Mutex<HashMap<String, Vec<tokio::sync::mpsc::Sender<()>>>>,
+    /// 磁盘写入互斥：防止并发配对/忘记设备写盘时互相覆盖临时文件。
+    persist_lock: Mutex<()>,
 }
 
 impl AuthState {
@@ -109,6 +115,7 @@ impl AuthState {
             devices: Mutex::new(devices),
             rate: Mutex::new(RateLimit::default()),
             connections: Mutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -180,33 +187,40 @@ impl AuthState {
             return Err(AuthError::RateLimited);
         }
 
-        // 窗口未开启或已过期 → PairingClosed；窗口内凭据不匹配 → InvalidCredential。
-        let window_open = self
-            .pairing
-            .lock()
-            .expect("配对锁未中毒")
-            .as_ref()
-            .is_some_and(|pairing| pairing.expires_unix > now_unix());
-        if !window_open {
-            return Err(AuthError::PairingClosed);
-        }
-        let valid = {
-            let slot = self.pairing.lock().expect("配对锁未中毒");
-            let pairing = slot.as_ref().expect("窗口已确认开启");
-            let secret_ok = secret.is_some_and(|s| constant_time_eq(s, &pairing.secret));
-            let pin_ok = pin.is_some_and(|p| constant_time_eq(p, &pairing.pin));
-            secret_ok || pin_ok
+        // 单临界区原子完成窗口过期校验、凭据比对与一次性消耗，
+        // 避免分段加锁导致并发配对 TOCTOU panic（锁中毒）或重放双发凭证。
+        let pair_check = {
+            let mut slot = self.pairing.lock().unwrap_or_else(|p| p.into_inner());
+            let now = now_unix();
+            match slot.as_ref() {
+                Some(pairing) if pairing.expires_unix > now => {
+                    let secret_ok = secret.is_some_and(|s| constant_time_eq(s, &pairing.secret));
+                    let pin_ok = pin.is_some_and(|p| constant_time_eq(p, &pairing.pin));
+                    if secret_ok || pin_ok {
+                        // 兑换成功：在锁内立即作废窗口，保证单次有效。
+                        *slot = None;
+                        Ok(())
+                    } else {
+                        Err(AuthError::InvalidCredential)
+                    }
+                }
+                _ => {
+                    *slot = None;
+                    Err(AuthError::PairingClosed)
+                }
+            }
         };
-        if !valid {
-            self.rate
-                .lock()
-                .expect("限流锁未中毒")
-                .record_failure(client_ip, now_unix());
-            return Err(AuthError::InvalidCredential);
+        if let Err(err) = pair_check {
+            if matches!(err, AuthError::InvalidCredential) {
+                self.rate
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_failure(client_ip, now_unix());
+            }
+            return Err(err);
         }
 
-        // 兑换成功：凭证作废 + 签发持久化 credential。
-        self.stop_pairing();
+        // 签发持久化 credential。
         let credential = random_hex(CREDENTIAL_BYTES);
         let credential_hash = sha256_hex(&credential);
         let device = TrustedDevice {
@@ -294,14 +308,12 @@ impl AuthState {
     // /ws 连接吊销
     // ------------------------------------------------------------------
 
-    /// 注册一条 /ws 连接的关闭通知（设备凭证已被验证后）。
+    /// 注册一条 /ws 连接的关闭通知（设备凭证已被验证后）；同时顺带清理已关闭连接防泄漏。
     pub fn register_connection(&self, device_id: &str, close: tokio::sync::mpsc::Sender<()>) {
-        self.connections
-            .lock()
-            .expect("连接表锁未中毒")
-            .entry(device_id.to_owned())
-            .or_default()
-            .push(close);
+        let mut map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let list = map.entry(device_id.to_owned()).or_default();
+        list.retain(|tx| !tx.is_closed());
+        list.push(close);
     }
 
     fn revoke_connections(&self, device_id: &str) {
@@ -323,16 +335,34 @@ impl AuthState {
     // ------------------------------------------------------------------
 
     fn persist(&self) -> Result<(), AuthError> {
-        let devices = self.devices.lock().expect("设备锁未中毒");
+        let snapshot = self
+            .devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let payload = serde_json::to_vec_pretty(&PersistedDevices {
             schema_version: 1,
-            devices: &devices,
+            devices: &snapshot,
         })
         .map_err(|e| AuthError::Persist(e.to_string()))?;
+        let _guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let path = trusted_devices_path(&self.config_path);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, payload).map_err(|e| AuthError::Persist(e.to_string()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| AuthError::Persist(e.to_string()))?;
+        let seq = AUTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        let tmp = path.with_file_name(tmp_name);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AuthError::Persist(err.to_string()));
+        }
         Ok(())
     }
 }
@@ -352,13 +382,28 @@ fn trusted_devices_path(config_path: &std::path::Path) -> PathBuf {
 
 fn load_devices(config_path: &std::path::Path) -> Result<Vec<TrustedDevice>, String> {
     let path = trusted_devices_path(config_path);
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
     #[derive(Deserialize)]
     struct Loaded {
         devices: Vec<TrustedDevice>,
     }
-    let loaded: Loaded = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(loaded.devices)
+    match serde_json::from_slice::<Loaded>(&bytes) {
+        Ok(loaded) => Ok(loaded.devices),
+        Err(err) => {
+            // 保留损坏文件副本，避免下次保存静默覆盖原始可信设备列表。
+            let backup = path.with_extension("json.corrupt.bak");
+            let _ = std::fs::copy(&path, &backup);
+            eprintln!(
+                "[auth] 可信设备文件解析失败（已备份至 {}）: {err}",
+                backup.display()
+            );
+            Err(err.to_string())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -439,9 +484,8 @@ pub fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<Str
 impl RateLimit {
     fn prune(&mut self, now: i64) {
         self.failures.retain(|_, timestamps| {
-            timestamps
-                .last()
-                .is_some_and(|t| now - *t <= RATE_WINDOW_SECS)
+            timestamps.retain(|t| now - *t <= RATE_WINDOW_SECS);
+            !timestamps.is_empty()
         });
     }
 
@@ -571,5 +615,34 @@ mod tests {
             extract_cookie(&headers, "lm_device").as_deref(),
             Some("abc123")
         );
+    }
+
+    #[test]
+    fn concurrent_pairing_issues_only_one_credential_without_panic() {
+        let config = temp_config("concurrent-pair");
+        let auth = std::sync::Arc::new(AuthState::new(config.clone()));
+        let info = auth.start_pairing();
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let auth = std::sync::Arc::clone(&auth);
+            let secret = info.secret.clone();
+            handles.push(std::thread::spawn(move || {
+                auth.pair(
+                    Some(&secret),
+                    None,
+                    &format!("Phone-{idx}"),
+                    &format!("10.0.0.{}", 10 + idx),
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        for h in handles {
+            if h.join().expect("并发配对不得 panic").is_ok() {
+                ok_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 1, "单次配对窗口并发兑换只允许成功一次");
+        assert_eq!(auth.list_devices().len(), 1);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 }

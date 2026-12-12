@@ -91,6 +91,11 @@ pub struct SourceSpec {
     /// VBAN 网络接收源的流名（`SourceKind::Vban` 时使用）；其它类型为 `None`。
     #[serde(default)]
     pub stream_name: Option<String>,
+    /// 硬件设备的原始系统友好名（`DeviceCapture` / `DeviceLoopback` 使用）。
+    /// 当用户重命名卡片 `display_name` 或 USB 驱动重启重建 WASAPI GUID 时，
+    /// 仍可用该字段进行唯一安全自动重绑。旧配置通过 `#[serde(default)]` 回退为 `None`。
+    #[serde(default)]
+    pub device_name: Option<String>,
     pub display_name: String,
 }
 
@@ -119,6 +124,10 @@ pub struct SinkSpec {
     /// `Device` 为 `None`。
     #[serde(default)]
     pub remote_addr: Option<String>,
+    /// 硬件输出设备的原始系统友好名（`SinkKind::Device` 使用）。
+    /// 用于在重启后 WASAPI GUID 变化且用户自定义过 `display_name` 时进行安全自动重绑。
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -222,6 +231,8 @@ pub enum RouteGraphError {
     MissingSend(String),
     #[error("增益超出范围: {0} dB")]
     InvalidGain(f32),
+    #[error("节点类型不支持该操作: {0}")]
+    InvalidNode(String),
 }
 
 impl RouteGraph {
@@ -380,6 +391,7 @@ mod route_graph_tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -392,6 +404,7 @@ mod route_graph_tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }
     }
 

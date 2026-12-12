@@ -23,6 +23,7 @@ export interface SourceBrief {
   endpoint_id: string | null;
   process_id: number | null;
   executable_path: string | null;
+  device_name?: string | null;
 }
 
 export interface ChannelBrief {
@@ -38,6 +39,17 @@ export interface ExternalOutputBrief {
   kind?: "device" | "vban";
   /** VBAN 网络目标的流名（kind === "vban" 时使用）。 */
   stream_name?: string | null;
+  device_name?: string | null;
+}
+
+/** 硬件端点自动重绑事件单条记录。 */
+export interface ReboundDeviceItem {
+  node_kind: "source" | "external";
+  node_id: string;
+  display_name: string;
+  old_endpoint_id: string;
+  new_endpoint_id: string;
+  new_device_name: string;
 }
 
 /** 应用设置（设置页持久化内容）。 */

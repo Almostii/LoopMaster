@@ -303,8 +303,10 @@ mod tests {
         let mut bytes = [0u8; 24];
         encode_from_stereo(native, &[0.25, -0.5], 1, &mut bytes).unwrap();
         let samples: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
         assert_eq!(samples, [0.25, -0.5, 0.0, 0.0, 0.0, 0.0]);
     }

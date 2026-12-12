@@ -530,6 +530,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -547,6 +548,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }
     }
     fn source_send(id: &str, source_id: &str, bus_id: &str) -> SendSpec {

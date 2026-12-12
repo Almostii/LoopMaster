@@ -259,9 +259,9 @@ impl StateHub {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// 订阅 revision 变更（watch：只保留最新值，不回放历史）。
+    /// 订阅 revision 变更（watch：从当前最新值起订阅，不重放历史）。
     pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self._notify_rx.clone()
+        self.notify.subscribe()
     }
 
     /// 标记权威状态已变化：revision +1 并通知订阅者。
@@ -326,7 +326,8 @@ impl StateHub {
         }
         engine.command(command)?;
         drop(engine_slot);
-        self.bump(); // 引擎内部状态已变（revision 应递增）
+        // 不在此处提前 bump：调用方 `apply_route_edit` 在 `replace_editor` 时统一 bump，
+        // 避免向订阅者先推送一帧携带旧草稿的快照。
         Ok(())
     }
 
@@ -402,8 +403,25 @@ impl StateHub {
     }
 
     /// 替换监听抽头注册表（壳层 monitor-tap pump 随引擎 session 重建调用）。
+    ///
+    /// 仅当可监听的 bus 列表实际发生变化时 `bump()`，避免引擎停机期间每 200ms
+    /// 空清刷屏，同时确保引擎启停后已连接的远程端即时收到 `monitor_available` 更新。
     pub fn set_monitor_taps(&self, taps: Vec<(loopmaster_audio_core::BusId, MonitorTapEndpoint)>) {
-        *self.monitor_taps.lock().expect("监听抽头锁未中毒") = taps;
+        let mut slot = self.monitor_taps.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = slot.len() != taps.len()
+            || slot
+                .iter()
+                .zip(taps.iter())
+                .any(|((a, _), (b, _))| a.0 != b.0);
+        let old = std::mem::replace(&mut *slot, taps);
+        drop(slot);
+        // 标记被替换/清空的旧抽头已关闭，使绑在旧 session 上的监听编码任务及时退出。
+        for (_, tap) in old {
+            tap.close();
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// 清空监听抽头（引擎停止）。

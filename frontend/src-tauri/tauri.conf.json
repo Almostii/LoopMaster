@@ -1,7 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LoopMaster",
-  "version": "1.2.1",
+  "mainBinaryName": "LoopMaster",
+  "version": "1.2.2",
   "identifier": "com.loopmaster.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -18,13 +19,14 @@
         "height": 700,
         "decorations": false,
         "transparent": false,
+        "visible": false,
         "dragDropEnabled": false,
         "backgroundColor": "#e5e7eb",
         "shadow": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost https://api.github.com; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {

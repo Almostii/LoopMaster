@@ -223,8 +223,13 @@ impl VBanHeader {
         self.format_nbc as usize + 1
     }
 
-    /// 位深格式。
+    /// 位深格式（校验高 4 位编解码为 PCM 0x00 且 Bit3 保留位为 0，拒绝非 PCM 压缩包）。
     pub fn bit_format(&self) -> Result<VBanBitFormat, VBanPacketError> {
+        if (self.format_bit & 0b1111_1000) != 0 {
+            return Err(VBanPacketError::InvalidBitFormatIndex {
+                index: self.format_bit,
+            });
+        }
         VBanBitFormat::from_index(self.format_bit & 0b0111)
     }
 
@@ -282,8 +287,10 @@ impl VBanStreamConfig {
                 reason: "流名包含不可打印或非 ASCII 字节".into(),
             });
         }
-        if channels == 0 {
-            return Err(VBanPacketError::TooManyChannels { channels: 0 });
+        if channels == 0 || channels > 256 {
+            return Err(VBanPacketError::TooManyChannels {
+                channels: channels as usize,
+            });
         }
         sample_rate_to_index_result(sample_rate)?;
         Ok(Self {

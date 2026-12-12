@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import { pickDefaultLanIp } from "../lib";
 import type { NetworkNodeBrief, NodeIdentityBrief } from "../types";
 import {
   checkNetworkFirewall,
@@ -101,7 +102,11 @@ export default function DeviceView() {
         // 仅展示防火墙放行状态，**不自动提权**：规则缺失/有遗留规则时由用户
         // 点「重新放行」显式授权（避免每次打开页面触发 UAC 与提权进程闪现）。
         if (id.network_enabled) {
-          void checkNetworkFirewall().then(setFirewall).catch(() => {});
+          void checkNetworkFirewall()
+            .then((fw) => {
+              if (!cancelled) setFirewall(fw);
+            })
+            .catch(() => {});
         }
       })
       .catch((e) => {
@@ -118,8 +123,6 @@ export default function DeviceView() {
   // 订阅节点上线/下线事件，实时更新列表
   useEffect(() => {
     let active = true;
-    let unlistenResolved: (() => void) | null = null;
-    let unlistenRemoved: (() => void) | null = null;
 
     void onNodeResolved((node) => {
       if (!active) return;
@@ -129,22 +132,25 @@ export default function DeviceView() {
         return [...prev, node];
       });
     }).then((un) => {
-      unlistenResolved = un;
+      if (!active) {
+        un();
+        return;
+      }
       unlistenRefs.current.push(un);
     });
     void onNodeRemoved((nodeId) => {
       if (!active) return;
       setNodes((prev) => prev.filter((n) => n.node_id !== nodeId));
     }).then((un) => {
-      unlistenRemoved = un;
+      if (!active) {
+        un();
+        return;
+      }
       unlistenRefs.current.push(un);
     });
 
     return () => {
       active = false;
-      // 立即移除已注册的监听；尚未 resolve 的由 unlistenRefs 兜底。
-      unlistenResolved?.();
-      unlistenRemoved?.();
       unlistenRefs.current.forEach((un) => un());
       unlistenRefs.current = [];
     };
@@ -164,18 +170,83 @@ export default function DeviceView() {
   const [devices, setDevices] = useState<TrustedDevice[]>([]);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
+  // 多网卡时允许用户点选切换访问/二维码使用的本机 IP，以及一键复制链接反馈。
+  const [selectedIp, setSelectedIp] = useState<string>("");
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
-  // 配对倒计时：开启后每秒递减，到 0 自动隐藏。
   useEffect(() => {
-    if (!pairing) {
+    const addrs = identity.addresses ?? [];
+    if (addrs.length === 0) {
+      setSelectedIp("");
+      return;
+    }
+    setSelectedIp((prev) => (prev && addrs.includes(prev) ? prev : pickDefaultLanIp(addrs)));
+  }, [identity.addresses]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  async function handleCopyUrl(url: string) {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  }
+
+  // 配对倒计时：开启后每秒递减，到 0 自动停止定时器并关闭展示；
+  // 窗口开启期间每 3 秒刷新一次已配对设备与窗口状态，使手机扫码配对后自动入列。
+  useEffect(() => {
+    if (!pairing || pairing.expires_in_secs <= 0) {
       setPairingRemaining(0);
       return;
     }
+    let active = true;
     setPairingRemaining(pairing.expires_in_secs);
+    let ticks = 0;
     const timer = window.setInterval(() => {
-      setPairingRemaining((prev) => (prev > 0 ? prev - 1 : 0));
+      ticks += 1;
+      setPairingRemaining((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          return 0;
+        }
+        return prev - 1;
+      });
+      if (ticks % 3 === 0) {
+        void Promise.all([listTrustedDevices(), getPairingStatus()])
+          .then(([deviceList, status]) => {
+            if (!active) return;
+            setDevices(deviceList);
+            if (!status) {
+              setPairing(null);
+            }
+          })
+          .catch(() => {});
+      }
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [pairing]);
 
   // 刷新配对开关、可信设备与配对窗口状态。
@@ -185,16 +256,21 @@ export default function DeviceView() {
       setDevices([]);
       return;
     }
+    let cancelled = false;
     void Promise.all([getPairingRequired(), listTrustedDevices(), getPairingStatus()])
       .then(([required, deviceList, pairingStatus]) => {
+        if (cancelled) return;
         setRequirePairing(required);
         setDevices(deviceList);
         setPairing(pairingStatus);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setPairingError(e instanceof Error ? e.message : "读取配对状态失败。");
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => {
+      cancelled = true;
+    };
   }, [identity.network_enabled, identity.web_port]);
 
   async function handleTogglePairing(enabled: boolean) {
@@ -205,7 +281,8 @@ export default function DeviceView() {
       await setPairingRequired(enabled);
       setRequirePairing(enabled);
       if (!enabled) {
-        // 关闭配对：结束配对窗口并收起可信设备管理。
+        // 关闭配对：同步结束后端配对窗口并收起可信设备管理。
+        await stopPairing().catch(() => {});
         setPairing(null);
       }
     } catch (e) {
@@ -260,15 +337,17 @@ export default function DeviceView() {
     }
   }
 
-  // 配对二维码地址：优先取 RFC1918 私网地址（真实局域网口），跳过虚拟网卡。
+  // 远程访问与二维码地址：支持多网卡手动切换，默认优先 192.168.x.x 物理局域网口。
   const lanHost =
-    identity.addresses?.find((addr) =>
-      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(addr),
-    ) ??
-    identity.addresses?.[0] ??
-    "127.0.0.1";
+    (selectedIp && identity.addresses?.includes(selectedIp) ? selectedIp : "") ||
+    pickDefaultLanIp(identity.addresses);
+  const effectiveWebPort = identity.web_port > 0 ? identity.web_port : 8920;
+  const directConsoleUrl =
+    identity.network_enabled && identity.web_port > 0
+      ? `http://${lanHost}:${identity.web_port}`
+      : "";
   const pairingUrl = pairing
-    ? `http://${lanHost}:${identity.web_port > 0 ? identity.web_port : 8920}/pair#secret=${pairing.secret}`
+    ? `http://${lanHost}:${effectiveWebPort}/pair#secret=${pairing.secret}`
     : "";
 
   // 确保防火墙放行 VBAN（UDP）与 Web 控制台（TCP）：规则缺失时自动提权放行，
@@ -292,12 +371,13 @@ export default function DeviceView() {
       const message =
         e instanceof Error
           ? e.message
-          : "防火墙未放行。需要放行 VBAN（UDP 6980）与 Web 控制台（TCP）入站。";
+          : "防火墙未放行。需要放行 VBAN（UDP 6980）、Web 控制台（TCP）与监听媒体（WebRTC UDP）。";
       setFirewall({
         port_available: true,
         rule_exists: false,
         vban_rule_exists: false,
         web_rule_exists: false,
+        webrtc_rule_exists: false,
         checked: true,
         message,
       });
@@ -307,6 +387,7 @@ export default function DeviceView() {
         rule_exists: false,
         vban_rule_exists: false,
         web_rule_exists: false,
+        webrtc_rule_exists: false,
         checked: true,
         message,
       };
@@ -335,6 +416,7 @@ export default function DeviceView() {
               rule_exists: false,
               vban_rule_exists: false,
               web_rule_exists: false,
+              webrtc_rule_exists: false,
               checked: true,
               message,
             },
@@ -417,20 +499,46 @@ export default function DeviceView() {
           </div>
           <div className="device-meta-item">
             <span className="device-meta-label">访问地址</span>
-            <span className="device-meta-value device-mono">
-              {identity.network_enabled && identity.web_port > 0
-                ? `http://${lanHost}:${identity.web_port}`
-                : "未开启"}
+            <span className="device-meta-value device-mono device-url-row">
+              {directConsoleUrl ? (
+                <>
+                  <span>{directConsoleUrl}</span>
+                  <button
+                    type="button"
+                    className="device-copy-btn"
+                    onClick={() => void handleCopyUrl(directConsoleUrl)}
+                  >
+                    {copied ? "已复制" : "复制"}
+                  </button>
+                </>
+              ) : (
+                "未开启"
+              )}
             </span>
           </div>
-          {/* 本机 IP：用户可在其他电脑上手动输入该地址进行连接 */}
+          {/* 本机 IP：多网卡时支持点选切换访问地址与二维码使用的网段 */}
           <div className="device-meta-item">
             <span className="device-meta-label">本机 IP</span>
-            <span className="device-meta-value device-mono device-meta-wrap">
-              {identity.addresses && identity.addresses.length > 0
-                ? identity.addresses.join("、")
-                : "（未获取到局域网地址）"}
-            </span>
+            <div className="device-meta-value device-mono device-meta-wrap">
+              {identity.addresses && identity.addresses.length > 1 ? (
+                <div className="device-ip-chips" title="点击切换二维码与访问地址使用的网卡 IP">
+                  {identity.addresses.map((addr) => (
+                    <button
+                      key={addr}
+                      type="button"
+                      className={`device-ip-chip ${addr === lanHost ? "active" : ""}`}
+                      onClick={() => setSelectedIp(addr)}
+                    >
+                      {addr}
+                    </button>
+                  ))}
+                </div>
+              ) : identity.addresses && identity.addresses.length === 1 ? (
+                identity.addresses[0]
+              ) : (
+                "（未获取到局域网地址）"
+              )}
+            </div>
           </div>
           {identity.network_enabled && (
             <div className="device-pair-toggle">
@@ -446,7 +554,7 @@ export default function DeviceView() {
               <span className="device-pair-toggle-hint">
                 {requirePairing
                   ? "开启后，设备需扫码或输入 PIN 配对后才能控制。"
-                  : "关闭（默认）：局域网内设备输入上方地址即可访问，无需配对。"}
+                  : "关闭（默认）：局域网内设备扫码或打开上方地址即可直接使用，无需配对或安装证书。"}
               </span>
             </div>
           )}
@@ -469,6 +577,14 @@ export default function DeviceView() {
                 Web TCP {identity.web_port > 0 ? identity.web_port : "—"}{" "}
                 {firewall.web_rule_exists ? "已放行" : "未放行"}
               </span>
+              <span
+                className={`device-firewall-badge ${
+                  firewall.webrtc_rule_exists ? "ok" : "warn"
+                }`}
+              >
+                WebRTC UDP{" "}
+                {firewall.webrtc_rule_exists ? "已放行" : "未放行"}
+              </span>
               {!firewall.rule_exists && (
                 <button
                   type="button"
@@ -488,6 +604,45 @@ export default function DeviceView() {
           )}
         </div>
       </section>
+
+      {/* 免配对直连二维码（默认开放访问模式下直接展示，手机扫码即用） */}
+      {identity.network_enabled && !requirePairing && directConsoleUrl && (
+        <section className="device-trust-card">
+          <div className="device-trust-head">
+            <div className="device-trust-titles">
+              <div className="device-trust-title">手机扫码直连控制台</div>
+              <div className="device-trust-subtitle">
+                同局域网浏览器扫码即可远程调音与无线监听，无需安装 CA 证书或配对
+              </div>
+            </div>
+          </div>
+          <div className="pairing-box direct-qr-box">
+            <div className="pairing-qr">
+              <QRCodeSVG value={directConsoleUrl} size={156} bgColor="#ffffff" fgColor="#000000" />
+            </div>
+            <div className="pairing-meta">
+              <div className="direct-qr-url-row">
+                <span className="pairing-url">{directConsoleUrl}</span>
+                <button
+                  type="button"
+                  className="device-copy-btn"
+                  onClick={() => void handleCopyUrl(directConsoleUrl)}
+                >
+                  {copied ? "已复制" : "复制地址"}
+                </button>
+              </div>
+              <div className="device-trust-desc">
+                支持远程音量推子、静音/开关控制与 WebRTC 实时无线监听。
+              </div>
+              {identity.addresses && identity.addresses.length > 1 && (
+                <div className="device-trust-desc">
+                  检测到多个本机 IP，若手机无法打开，请在上方「本机 IP」点选与手机同网段的地址（如 `192.168.x.x`）。
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 信任的设备与配对（仅"要求配对"模式下展示） */}
       {identity.network_enabled && requirePairing && (

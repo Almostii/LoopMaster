@@ -10,15 +10,21 @@
 //!   其他未知版本返回 `UnsupportedSchemaVersion`。
 
 use loopmaster_audio_core::{
-    BusId, BusSpec, EndpointId, RouteGraph, RouteGraphError, SendId, SendSpec, SinkId, SinkSpec,
-    SourceId, SourceSpec,
+    BusId, BusSpec, EndpointId, RouteGraph, RouteGraphError, SendId, SendSpec, SinkId, SinkKind,
+    SinkSpec, SourceId, SourceSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use thiserror::Error;
+
+/// 进程级配置写入互斥锁：串行化同路径并发写盘，避免临时文件与重命名互相踩踏。
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 当前配置 schema 版本。
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
@@ -120,23 +126,36 @@ impl AppConfig {
         Self::from_json(&bytes)
     }
 
-    /// 保存到文件：先写同目录临时文件并 `sync_all`，再原子替换目标文件。
+    /// 保存到文件：串行化写锁 + 唯一临时文件 + `sync_all` + 原子替换。
     ///
-    /// 写入中断只会留下一个不完整的 `.tmp` 残留，目标文件保持上一次
-    /// 完整内容；下一次保存会覆盖残留的 `.tmp`。`sync_all` 保证数据在
-    /// 进程崩溃/断电场景下已落盘后再替换。
+    /// 并发保存不会互相覆盖同一 `.tmp`；写入失败会自动清理临时文件，旧配置文件保持完好。
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let bytes = self.to_json()?;
-        let tmp = temp_path_for(path);
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
+        let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = unique_temp_path_for(path);
+        let write_result = (|| -> io::Result<()> {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(ConfigError::Io(err));
+        }
+        // 清理历史固定命名残留的 `.tmp` 文件（如有）。
+        let legacy_tmp = temp_path_for(path);
+        if legacy_tmp.exists() {
+            let _ = fs::remove_file(&legacy_tmp);
+        }
         Ok(())
     }
 
     /// 按可用设备集合标记缺失 endpoint：保留路由，仅在 `ui_state` 中
     /// 记录缺失项（去重并排序），不按名称自动替换设备。
+    /// VBAN 网络目标不对应本地 WASAPI 端点，跳过缺失标记。
     pub fn mark_missing_endpoints(&mut self, available: &[EndpointId]) {
         let available: HashSet<&EndpointId> = available.iter().collect();
         let mut missing: Vec<EndpointId> = Vec::new();
@@ -148,6 +167,9 @@ impl AppConfig {
             }
         }
         for sink in &self.graph.sinks {
+            if sink.kind == SinkKind::Vban {
+                continue;
+            }
             if !available.contains(&sink.endpoint_id) {
                 missing.push(sink.endpoint_id.clone());
             }
@@ -279,8 +301,15 @@ pub enum ConfigError {
     Graph(#[from] RouteGraphError),
 }
 
-/// 与目标文件同目录的临时文件路径，保证 `fs::rename` 在同一文件系统内
-/// 原子替换。
+/// 与目标文件同目录的唯一临时文件路径（含 PID + 递增序号），避免并发写入冲突。
+fn unique_temp_path_for(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    path.with_file_name(tmp_name)
+}
+
+/// 历史固定临时文件路径（仅用于清理残留与测试兼容）。
 fn temp_path_for(path: &Path) -> PathBuf {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
@@ -301,6 +330,7 @@ mod v2_tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "Source".into(),
             }],
             buses: vec![BusSpec {
@@ -314,6 +344,7 @@ mod v2_tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -468,6 +499,26 @@ mod v2_tests {
     }
 
     #[test]
+    fn missing_endpoints_skips_vban_sinks() {
+        let mut g = graph();
+        g.sinks.push(SinkSpec {
+            id: SinkId("vban-out".into()),
+            endpoint_id: EndpointId("vban".into()),
+            display_name: "远端节点".into(),
+            kind: SinkKind::Vban,
+            stream_name: Some("Stream1".into()),
+            remote_addr: Some("192.168.1.20:6980".into()),
+            device_name: None,
+        });
+        let mut config = AppConfig::new(g);
+        config.mark_missing_endpoints(&[
+            EndpointId("endpoint-source".into()),
+            EndpointId("endpoint-sink".into()),
+        ]);
+        assert!(config.ui_state.missing_endpoints.is_empty());
+    }
+
+    #[test]
     fn sink_kind_serde_is_backward_compatible() {
         use loopmaster_audio_core::SinkKind as K;
 
@@ -479,6 +530,7 @@ mod v2_tests {
             kind: K::Vban,
             stream_name: Some("Out".into()),
             remote_addr: Some("192.168.1.100:6980".into()),
+            device_name: None,
         };
         let json = serde_json::to_string(&vban).unwrap();
         let round: SinkSpec = serde_json::from_str(&json).unwrap();

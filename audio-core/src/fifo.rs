@@ -256,14 +256,32 @@ impl LossyFifo {
     }
 
     /// 写入 interleaved 样本。满时先丢弃最旧样本腾位；单次写入超过容量时
-    /// 只保留最新 `capacity_samples` 个样本。永不阻塞。
+    /// 只保留最新 `capacity_samples` 个样本。永不阻塞于缓冲满。
     ///
     /// 返回本次因溢出丢弃的样本数（0 = 无溢出），供调用方计入引擎统计。
     pub fn push(&self, samples: &[f32]) -> u64 {
         if samples.is_empty() {
             return 0;
         }
-        let mut inner = self.inner.lock().expect("lossy fifo lock poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.push_locked(&mut inner, samples)
+    }
+
+    /// 实时线程非阻塞写入版本：使用 `try_lock()`，若消费端恰好持锁则直接
+    /// 丢弃本块并计入 `dropped_samples`，绝不在实时线程上阻塞等待或 panic。
+    pub fn try_push(&self, samples: &[f32]) -> u64 {
+        if samples.is_empty() {
+            return 0;
+        }
+        let Ok(mut inner) = self.inner.try_lock() else {
+            let dropped = samples.len() as u64;
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+            return dropped;
+        };
+        self.push_locked(&mut inner, samples)
+    }
+
+    fn push_locked(&self, inner: &mut Inner, samples: &[f32]) -> u64 {
         let mut dropped_this_call = 0u64;
 
         // consumer.slots() 是占用数的精确值（读端 head 只被消费方移动），
@@ -281,25 +299,24 @@ impl LossyFifo {
         };
 
         if free < samples.len() {
-            let deficit = samples.len() - free;
-            for _ in 0..deficit.min(occupied) {
-                match inner.consumer.pop() {
-                    Ok(_) => dropped_this_call += 1,
-                    Err(_) => break, // 理论不可达：deficit ≤ 已存数据
-                }
+            let deficit = (samples.len() - free).min(occupied);
+            if let Ok(chunk) = inner.consumer.read_chunk(deficit) {
+                let len = chunk.len();
+                chunk.commit_all();
+                dropped_this_call += len as u64;
             }
         }
-        inner
-            .producer
-            .push_entire_slice(samples)
-            .expect("lossy fifo：腾位后空间必然充足");
-        drop(inner);
+        if inner.producer.push_entire_slice(samples).is_err() {
+            // 理论上腾位后必成功；防御性计数避免实时线程 panic
+            dropped_this_call += samples.len() as u64;
+        } else {
+            self.pushed_samples
+                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        }
         if dropped_this_call > 0 {
             self.dropped_samples
                 .fetch_add(dropped_this_call, Ordering::Relaxed);
         }
-        self.pushed_samples
-            .fetch_add(samples.len() as u64, Ordering::Relaxed);
         dropped_this_call
     }
 
@@ -309,7 +326,7 @@ impl LossyFifo {
         if out.is_empty() {
             return 0;
         }
-        let mut inner = self.inner.lock().expect("lossy fifo lock poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let (filled, _rest) = inner.consumer.pop_partial_slice(out);
         filled.len()
     }
@@ -318,7 +335,7 @@ impl LossyFifo {
     pub fn available_samples(&self) -> usize {
         self.inner
             .lock()
-            .expect("lossy fifo lock poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .consumer
             .slots()
     }

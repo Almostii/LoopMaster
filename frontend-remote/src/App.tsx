@@ -42,13 +42,21 @@ type Theme = "light" | "dark";
 /** 主题：localStorage 优先，其次跟随系统；切换时把 `data-theme` 写到 `<html>`。 */
 function useTheme(): { theme: Theme; toggle: () => void } {
   const [theme, setTheme] = useState<Theme>(() => {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === "light" || stored === "dark") return stored;
+    try {
+      const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (stored === "light" || stored === "dark") return stored;
+    } catch {
+      /* 隐私模式或禁用存储时回退系统主题 */
+    }
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      /* 忽略存储写入失败 */
+    }
   }, [theme]);
   return { theme, toggle: () => setTheme((prev) => (prev === "light" ? "dark" : "light")) };
 }
@@ -148,6 +156,7 @@ function StripGroupHead({ name, kind }: { name: string; kind: string }) {
 /** 半透明音量条：单一竖向渐变条，显示当前 dB 并支持点击/拖动调整（双击复位 0 dB）。
  *  去掉原来的小 VU 电平表与独立推子手柄，整条既是显示也是控件。 */
 const VOLUME_BAR_HEIGHT = 160;
+const GAIN_SEND_INTERVAL_MS = 33;
 function VolumeBar({
   gainDb,
   onGainChange,
@@ -164,7 +173,9 @@ function VolumeBar({
     startY: number;
     startPos: number;
     lastTap: number;
-  }>({ pointerId: -1, startY: 0, startPos: 0, lastTap: 0 });
+    lastEmitAt: number;
+    pendingDb: number | null;
+  }>({ pointerId: -1, startY: 0, startPos: 0, lastTap: 0, lastEmitAt: 0, pendingDb: null });
 
   // 外部 gainDb 变化（来自其他客户端）→ 同步本地 pos（拖动中不打断）。
   useEffect(() => {
@@ -177,10 +188,11 @@ function VolumeBar({
     const now = performance.now();
     const state = dragRef.current;
     if (now - state.lastTap < 300) {
-      // 双击复位 0 dB
+      // 双击复位 0 dB（统一由 pointer 路径处理，避免与 onDoubleClick 重复触发或绕过 disabled）
       onGainChange(0);
       setPos(dbToFaderPos(0));
       state.lastTap = 0;
+      state.pendingDb = null;
       draggingRef.current = false;
       return;
     }
@@ -188,21 +200,36 @@ function VolumeBar({
     state.pointerId = event.pointerId;
     state.startY = event.clientY;
     state.startPos = pos;
+    state.lastEmitAt = 0;
+    state.pendingDb = null;
     draggingRef.current = true;
   };
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current || event.pointerId !== dragRef.current.pointerId) return;
+    if (disabled || !draggingRef.current || event.pointerId !== dragRef.current.pointerId) return;
     const delta = (event.clientY - dragRef.current.startY) / VOLUME_BAR_HEIGHT;
     const next = Math.min(1, Math.max(0, dragRef.current.startPos - delta));
     setPos(next);
-    onGainChange(faderPosToDb(next));
+    const nextDb = faderPosToDb(next);
+    const now = performance.now();
+    if (now - dragRef.current.lastEmitAt >= GAIN_SEND_INTERVAL_MS) {
+      dragRef.current.lastEmitAt = now;
+      dragRef.current.pendingDb = null;
+      onGainChange(nextDb);
+    } else {
+      dragRef.current.pendingDb = nextDb;
+    }
   };
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerId !== dragRef.current.pointerId) return;
     draggingRef.current = false;
     dragRef.current.pointerId = -1;
+    if (dragRef.current.pendingDb !== null && !disabled) {
+      const flushDb = dragRef.current.pendingDb;
+      dragRef.current.pendingDb = null;
+      onGainChange(flushDb);
+    }
   };
 
   const db = faderPosToDb(pos);
@@ -221,10 +248,6 @@ function VolumeBar({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onDoubleClick={() => {
-        onGainChange(0);
-        setPos(dbToFaderPos(0));
-      }}
     >
       <div className="volume-bar-track" />
       <div className="volume-bar-fill" style={{ height: `${percent}%` }} />
@@ -304,24 +327,18 @@ function SendRow({
   );
 }
 
-export default function App() {
+function ConsoleApp({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => void }) {
   const { state, status, setSendGain, setSendMuted, monitor } = useRemoteConsole();
   const [tab, setTab] = useState<Tab>("sources");
-  const pairing = usePairingFromUrl();
-  const { theme, toggle: toggleTheme } = useTheme();
+  const [selectedBus, setSelectedBus] = useState<string>("");
 
-  if (pairing) {
-    // 扫码进入配对流程：完成配对后清空 fragment 并重载（使用凭证 Cookie）。
-    return (
-      <PairingPanel
-        pairing={pairing}
-        onDone={() => {
-          window.location.hash = "";
-          window.location.reload();
-        }}
-      />
-    );
-  }
+  useEffect(() => {
+    if (monitor.availableBuses.length === 0) {
+      setSelectedBus("");
+    } else if (!selectedBus || !monitor.availableBuses.includes(selectedBus)) {
+      setSelectedBus(monitor.availableBuses[0]);
+    }
+  }, [monitor.availableBuses, selectedBus]);
 
   if (!state) {
     const connecting = status === "connecting" || status === "reconnecting";
@@ -368,7 +385,8 @@ export default function App() {
                 <select
                   className="monitor-bus-select"
                   id="monitor-bus-select"
-                  defaultValue={monitor.availableBuses[0]}
+                  value={selectedBus || monitor.availableBuses[0]}
+                  onChange={(e) => setSelectedBus(e.target.value)}
                   disabled={monitor.status !== "idle" && monitor.status !== "failed"}
                   aria-label="监听通道"
                 >
@@ -391,10 +409,7 @@ export default function App() {
                   if (monitor.paused) {
                     void monitor.resume();
                   } else if (monitor.status === "idle" || monitor.status === "failed") {
-                    const select = document.getElementById(
-                      "monitor-bus-select",
-                    ) as HTMLSelectElement | null;
-                    void monitor.start(select?.value ?? undefined);
+                    void monitor.start(selectedBus || monitor.availableBuses[0] || undefined);
                   } else {
                     void monitor.stop();
                   }
@@ -444,6 +459,20 @@ export default function App() {
         </button>
       </nav>
 
+      {monitor.status !== "idle" &&
+        (monitor.status !== "playing" || monitor.paused || monitor.diag.packets === 0) && (
+        <div className={`monitor-diag-bar ${monitor.status}`}>
+          <span>
+            链路: {monitor.diag.connState} / ICE: {monitor.diag.iceState} · 已收{" "}
+            {monitor.diag.packets} 包
+            {monitor.diag.audioLevel != null
+              ? ` · 音频电平 ${Math.round(monitor.diag.audioLevel * 100)}%`
+              : ""}
+            {monitor.paused ? " · 浏览器已暂停（请点上方“点按播放”）" : ""}
+          </span>
+        </div>
+      )}
+
       <section className="strip-shelf">
         {tab === "sources" ? (
           state.sources.length === 0 ? (
@@ -489,22 +518,16 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="strip-group-body strip-group-body-rows">
-                    {sends.map((send) => {
-                      const sourceName =
-                        state.sources.find((src) => src.id === send.source)?.display_name ??
-                        send.source ??
-                        "未知音源";
-                      return (
-                        <SendRow
-                          key={send.send_id}
-                          send={send}
-                          sourceName={sourceName}
-                          targetName={sinkName(state, send.external_output ?? "")}
-                          onGain={(db) => setSendGain(send.send_id, db)}
-                          onMute={(muted) => setSendMuted(send.send_id, muted)}
-                        />
-                      );
-                    })}
+                    {sends.map((send) => (
+                      <SendRow
+                        key={send.send_id}
+                        send={send}
+                        sourceName={channel.display_name}
+                        targetName={sinkName(state, send.external_output ?? "")}
+                        onGain={(db) => setSendGain(send.send_id, db)}
+                        onMute={(muted) => setSendMuted(send.send_id, muted)}
+                      />
+                    ))}
                   </div>
                 )}
               </div>
@@ -518,4 +541,24 @@ export default function App() {
       </footer>
     </main>
   );
+}
+
+export default function App() {
+  const pairing = usePairingFromUrl();
+  const { theme, toggle: toggleTheme } = useTheme();
+
+  if (pairing) {
+    // 扫码进入配对流程：未挂载 ConsoleApp，避免在未拿凭证前建立必然失败的 /ws 连接。
+    return (
+      <PairingPanel
+        pairing={pairing}
+        onDone={() => {
+          window.location.hash = "";
+          window.location.reload();
+        }}
+      />
+    );
+  }
+
+  return <ConsoleApp theme={theme} toggleTheme={toggleTheme} />;
 }

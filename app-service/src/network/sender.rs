@@ -204,9 +204,9 @@ mod tests {
     use loopmaster_audio_core::vban::packet::{VBAN_HEADER_SIZE, VBAN_MAGIC};
 
     fn random_port() -> u16 {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+        // 用 UDP socket 探测空闲端口，避免 Windows 下 TcpListener 选到被排除的 UDP 端口段导致 WSAEACCES (10013)。
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
     }
 
     #[test]

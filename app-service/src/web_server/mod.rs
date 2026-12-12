@@ -264,13 +264,8 @@ async fn serve(
         shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
     });
 
-    // revision 投影：验证 StateHub watch 通知跨 runtime 边界可用（子任务 2
-    // 的 /ws 广播以此为基线）；同时作为内嵌服务存活的诊断线索。
-    let mut revision_rx = hub.subscribe();
-    let revision_task = tokio::spawn(async move { while revision_rx.changed().await.is_ok() {} });
-
     // meter 广播任务 + /ws 路由（子任务 2）+ 配对/可信设备（子任务 4）。
-    let meter_tx = ws::spawn_meter_task(hub.clone(), config.meter_hz);
+    let (meter_tx, meter_task) = ws::spawn_meter_task(hub.clone(), config.meter_hz);
     // 6.3 网页端无线监听服务（抽头注册表在 StateHub，peer 表在此）。
     let monitor = monitor::MonitorService::new(hub.clone());
     let app = ws::ws_router()
@@ -292,10 +287,10 @@ async fn serve(
             let _ = server.handle(server_handle).serve(app).await;
         }
     }
-    // 服务退出：回收全部监听 peer（S1-5 网络开关联动）。
+    // 服务退出：回收全部监听 peer（S1-5 网络开关联动）并中止后台任务。
     monitor.shutdown().await;
+    meter_task.abort();
     shutdown_task.abort();
-    revision_task.abort();
 }
 
 #[cfg(test)]
@@ -470,6 +465,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "麦克风".into(),
         }))
         .unwrap();
@@ -485,6 +481,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }))
         .unwrap();
         hub.apply_route_edit(RouteEdit::SetSend(SendSpec::SourceToBus {
@@ -628,18 +625,6 @@ mod tests {
             .expect("协议错误");
         assert!(first.into_text().unwrap().contains("initial_state"));
 
-        // 注入两条监听抽头（不启动真实引擎，直接写 StateHub）。
-        hub.set_monitor_taps(vec![
-            (
-                loopmaster_audio_core::BusId("bus_a".into()),
-                loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap(),
-            ),
-            (
-                loopmaster_audio_core::BusId("bus_b".into()),
-                loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap(),
-            ),
-        ]);
-
         type TestWs = tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >;
@@ -666,6 +651,25 @@ mod tests {
                 }
             }
         }
+
+        // 注入两条监听抽头（不启动真实引擎，直接写 StateHub），应主动推送更新后的 initial_state
+        // （跳过期间可能穿插的二进制 meter 帧）。
+        hub.set_monitor_taps(vec![
+            (
+                loopmaster_audio_core::BusId("bus_a".into()),
+                loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap(),
+            ),
+            (
+                loopmaster_audio_core::BusId("bus_b".into()),
+                loopmaster_audio_windows::MonitorTapEndpoint::new().unwrap(),
+            ),
+        ]);
+        let updated = next_text(&mut ws).await;
+        assert!(updated.contains("initial_state"), "{updated}");
+        assert!(
+            updated.contains("bus_a") && updated.contains("bus_b"),
+            "{updated}"
+        );
 
         // 1) 未知 bus → 结构化错误。
         send_action(
@@ -818,6 +822,7 @@ mod tests {
             process_id: None,
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: "E2E Loopback".into(),
         });
         graph.buses.push(BusSpec {
@@ -831,6 +836,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         });
         graph.sends.push(SendSpec::SourceToBus {
             id: loopmaster_audio_core::SendId("e2e_send".into()),
@@ -1331,6 +1337,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: name.into(),
             }))
             .unwrap();
@@ -1347,6 +1354,7 @@ mod tests {
             kind: SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }))
         .unwrap();
         for send_id in ["send_mic", "send_music"] {
@@ -1472,12 +1480,14 @@ mod tests {
         let mut clients = Vec::with_capacity(CLIENT_COUNT);
         for index in 0..CLIENT_COUNT {
             let request = ws_request(&url, None, &origin);
-            let connected = tokio::time::timeout(
+            let Ok(connected) = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio_tungstenite::connect_async(request),
             )
             .await
-            .unwrap_or_else(|_| panic!("客户端 {index} connect_async 超时（5s）"));
+            else {
+                panic!("客户端 {index} connect_async 超时（5s）");
+            };
             let (mut ws, _) = connected.expect("客户端应连接成功");
             let first = ws_read_text(&mut ws, |text| text.contains("initial_state")).await;
             assert!(

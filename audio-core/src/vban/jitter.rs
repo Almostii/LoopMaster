@@ -70,7 +70,13 @@ pub struct VBanJitterBuffer {
     stats: VBanJitterStats,
     /// 参考帧样本数（首个 push 的帧样本数）；0 表示尚无帧。
     frame_samples: usize,
+    /// 连续超出窗口的候选帧追踪（用于检测发送端重启/帧号归零并自动 re-sync）：
+    /// `(last_out_of_window_frame, consecutive_count)`。
+    resync_candidate: Option<(u32, u8)>,
 }
+
+/// 连续收到多少个超窗递增帧后判定发送端已重启并自动重新同步。
+const RESYNC_THRESHOLD: u8 = 3;
 
 impl VBanJitterBuffer {
     /// 创建自适应 Jitter Buffer。
@@ -116,31 +122,59 @@ impl VBanJitterBuffer {
         if self.frames.contains_key(&nu_frame) {
             return Ok(());
         }
-        // 过旧帧（落后已输出帧号超过窗口）丢弃。
+
+        // 相对基准检查：已输出过则相对 last_emitted，否则相对 first_frame。
+        let window_half = (FRAME_WINDOW / 2) as i64;
         if let Some(last) = self.last_emitted {
             let offset = frame_offset(nu_frame, last);
-            if offset < 0 && -offset > (FRAME_WINDOW / 2) as i64 {
+            if offset <= 0 && -offset <= window_half {
+                // 已经输出过或迟到落在窗口内的旧帧：直接丢弃，避免僵尸帧滞留虚高水位。
+                self.stats.dropped_old += 1;
+                return Ok(());
+            }
+            if offset.abs() > window_half {
+                // 远超出当前窗口：单包视为过旧丢弃；若连续多个自增超窗包则判定发送端重启，触发 re-sync。
+                let next_count = match self.resync_candidate {
+                    Some((prev, cnt)) if frame_is_newer(nu_frame, prev) => cnt.saturating_add(1),
+                    _ => 1,
+                };
+                if next_count >= RESYNC_THRESHOLD {
+                    self.frames.clear();
+                    self.last_emitted = None;
+                    self.last_pushed = Some(nu_frame);
+                    self.first_frame = Some(nu_frame);
+                    self.resync_candidate = None;
+                    self.stats.discontinuities += 1;
+                    self.frames.insert(nu_frame, samples.to_vec());
+                    self.stats.received += 1;
+                    return Ok(());
+                }
+                self.resync_candidate = Some((nu_frame, next_count));
                 self.stats.dropped_old += 1;
                 return Ok(());
             }
         }
+        self.resync_candidate = None;
 
-        // 乱序判定：帧号落后于当前已接收最大帧号。
+        // 乱序与不连续判定（丢包数仅在 pop_next 真实跳过时统计，避免乱序误报及双重计丢包）。
         if let Some(last) = self.last_pushed {
             let offset = frame_offset(nu_frame, last);
             if offset < 0 {
                 self.stats.reordered += 1;
-            }
-            // 缺包检测：帧号跳跃超过 1（回绕感知，仅对更新帧）。
-            if offset > 1 {
-                // 缺失帧数 = offset - 1，截断到窗口内。
-                self.stats.lost += (offset - 1).min((FRAME_WINDOW / 2) as i64) as u64;
+            } else if offset > 1 {
                 self.stats.discontinuities += 1;
             }
         }
-        // 记录流起点帧号（首个成功 push 的帧），供首次 pop 选择基准。
-        if self.first_frame.is_none() {
-            self.first_frame = Some(nu_frame);
+        // 记录/修正流起点帧号（首次 pop 前若收到更早的乱序包，同步更新起点避免遗漏）。
+        match self.first_frame {
+            None => self.first_frame = Some(nu_frame),
+            Some(first) if self.last_emitted.is_none() => {
+                let off = frame_offset(nu_frame, first);
+                if off < 0 && -off <= window_half {
+                    self.first_frame = Some(nu_frame);
+                }
+            }
+            _ => {}
         }
         // 更新已接收最大帧号。
         if self
@@ -151,6 +185,8 @@ impl VBanJitterBuffer {
         }
         self.frames.insert(nu_frame, samples.to_vec());
         self.stats.received += 1;
+        // 强制容量有界：防止消费暂停或恶意洪水包导致 BTreeMap 无界增长。
+        self.enforce_capacity();
         Ok(())
     }
 
@@ -211,6 +247,27 @@ impl VBanJitterBuffer {
         }
     }
 
+    /// 强制缓存不超过 `FRAME_WINDOW` 上限，淘汰逻辑最旧帧。
+    fn enforce_capacity(&mut self) {
+        let max_len = FRAME_WINDOW as usize;
+        while self.frames.len() > max_len {
+            let Some(anchor) = self.last_pushed.or(self.last_emitted).or(self.first_frame) else {
+                break;
+            };
+            let oldest = self
+                .frames
+                .keys()
+                .copied()
+                .min_by_key(|f| frame_offset(*f, anchor));
+            if let Some(key) = oldest {
+                self.frames.remove(&key);
+                self.stats.dropped_old += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     /// 重置全部状态与统计。
     pub fn reset(&mut self) {
         self.frames.clear();
@@ -218,6 +275,7 @@ impl VBanJitterBuffer {
         self.last_pushed = None;
         self.first_frame = None;
         self.frame_samples = 0;
+        self.resync_candidate = None;
         self.stats = VBanJitterStats::default();
     }
 }
@@ -286,12 +344,24 @@ mod tests {
         let mut buf = VBanJitterBuffer::new();
         buf.push(10, &frame(2, 1.0)).unwrap();
         buf.push(14, &frame(2, 2.0)).unwrap();
-        // 跳到 14，缺失 11/12/13 三帧。
-        assert_eq!(buf.stats().lost, 3);
         assert_eq!(buf.stats().discontinuities, 1);
-        // pop 时再补计缺失（从 10 到 14）。
+        // pop 时仅统计真实缺失帧（从 10 跳到 14 缺失 11/12/13 三帧，不双重计数）。
         assert_eq!(buf.pop_next().unwrap(), frame(2, 1.0));
         assert_eq!(buf.pop_next().unwrap(), frame(2, 2.0));
+        assert_eq!(buf.stats().lost, 3);
+    }
+
+    #[test]
+    fn resyncs_when_sender_restarts_with_reset_frame_number() {
+        let mut buf = VBanJitterBuffer::new();
+        buf.push(5000, &frame(2, 1.0)).unwrap();
+        assert_eq!(buf.pop_next().unwrap(), frame(2, 1.0));
+        // 发送端重启后帧号归零，连续 3 个新帧触发自动 re-sync 而非永久丢弃。
+        buf.push(0, &frame(2, 2.0)).unwrap();
+        buf.push(1, &frame(2, 3.0)).unwrap();
+        buf.push(2, &frame(2, 4.0)).unwrap();
+        assert_eq!(buf.pop_next().unwrap(), frame(2, 4.0));
+        assert_eq!(buf.last_emitted(), Some(2));
     }
 
     #[test]

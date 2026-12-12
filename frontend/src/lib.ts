@@ -120,3 +120,53 @@ export function isSourceEnabled(route: RouteProfileSnapshot, sourceId: string): 
 export function isExternalEnabled(route: RouteProfileSnapshot, externalId: string): boolean {
   return sendsForExternal(route, externalId).some((s) => s.enabled);
 }
+
+/**
+ * 从本机 IPv4 列表中挑选默认局域网访问 IP：
+ * 优先 192.168.x.x（家庭/办公物理网卡），其次 10.x.x.x，再次 172.16-31.x.x，最后回退首项或 127.0.0.1。
+ */
+export function pickDefaultLanIp(addresses?: string[]): string {
+  if (!addresses || addresses.length === 0) return "127.0.0.1";
+  const cClass = addresses.find((addr) => addr.startsWith("192.168."));
+  if (cClass) return cClass;
+  const aClass = addresses.find((addr) => addr.startsWith("10."));
+  if (aClass) return aClass;
+  const bClass = addresses.find((addr) => /^172\.(1[6-9]|2\d|3[01])\./.test(addr));
+  if (bClass) return bClass;
+  return addresses[0];
+}
+
+/** 立体声通道映射预设（引擎内部恒为 2 声道：0=左 L，1=右 R）。 */
+export type ChannelMapPreset = "stereo" | "left_mono" | "right_mono" | "swap" | "custom";
+
+export const CHANNEL_MAP_PRESET_PAIRS: Record<
+  Exclude<ChannelMapPreset, "custom">,
+  [number, number][]
+> = {
+  stereo: [],
+  left_mono: [
+    [0, 0],
+    [0, 1],
+  ],
+  right_mono: [
+    [1, 0],
+    [1, 1],
+  ],
+  swap: [
+    [0, 1],
+    [1, 0],
+  ],
+};
+
+/** 识别当前 send 的 channel_map 对应哪个立体声预设。 */
+export function detectChannelMapPreset(channelMap: [number, number][]): ChannelMapPreset {
+  if (channelMap.length === 0) return "stereo";
+  if (channelMap.length === 2) {
+    const [p0, p1] = channelMap;
+    if (p0[0] === 0 && p0[1] === 0 && p1[0] === 1 && p1[1] === 1) return "stereo";
+    if (p0[0] === 0 && p0[1] === 0 && p1[0] === 0 && p1[1] === 1) return "left_mono";
+    if (p0[0] === 1 && p0[1] === 0 && p1[0] === 1 && p1[1] === 1) return "right_mono";
+    if (p0[0] === 0 && p0[1] === 1 && p1[0] === 1 && p1[1] === 0) return "swap";
+  }
+  return "custom";
+}

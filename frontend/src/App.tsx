@@ -133,6 +133,8 @@ function App() {
     addSourceFromDevice,
     addVbanSource,
     switchProcessSourceToDevice,
+    rebindSourceDevice,
+    rebindExternalOutputDevice,
     addOutputChannel,
     addExternalOutput,
     addVbanExternalOutput,
@@ -146,6 +148,7 @@ function App() {
     setSendEnabled,
     setSendMuted,
     setSendGain,
+    setSendChannelMap,
     renameSource,
     renameOutputChannel,
     renameExternalOutput,
@@ -159,6 +162,9 @@ function App() {
   // 进程可执行路径 -> 图标 data URI 缓存，打开来源 Picker 时按需加载。
   // 不用 PID 作 key，因为进程重启后 PID 会变化。
   const [procIconMap, setProcIconMap] = useState<Record<string, string | null>>({});
+  const procIconMapRef = useRef(procIconMap);
+  procIconMapRef.current = procIconMap;
+  const iconReqSeqRef = useRef(0);
   // 侧边栏状态 (默认收起, 向窗口内弹出, 不遮挡 sources)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [activeView, setActiveView] = useState<string>("router");
@@ -188,6 +194,19 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 主题全局生效：挂载在 App 层，避免重启后默认路由页恒为浅色、必须进入设置页才切换。
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", settings.theme);
+  }, [settings.theme]);
+
+  // 切离路由工作区时清空选中状态，避免残留选中项。
+  useEffect(() => {
+    if (activeView !== "router") {
+      setSelectedCard(null);
+      setSelectedWireId(null);
+    }
+  }, [activeView]);
+
   // 应用启动/路由变化时，为已存在的进程来源补齐图标。
   // 依赖加入 executable_path，保证进程重连/PID 变化后也会重新加载。
   useEffect(() => {
@@ -209,19 +228,9 @@ function App() {
 
   const wires = useMemo(() => computeWires(route), [route]);
 
-  // 侧边栏菜单(占位骨架, 待确认实际页面后再调整顺序/标签)
+  // 侧边栏菜单：移除未实现的“首页”占位项，仅保留可用功能视图。
   const sidebarTopItems: SidebarItem[] = useMemo(
     () => [
-      {
-        key: "home",
-        label: "首页",
-        icon: (
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M3 11l9-8 9 8" />
-            <path d="M5 10v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V10" />
-          </svg>
-        ),
-      },
       {
         key: "router",
         label: "音频路由",
@@ -355,7 +364,56 @@ function App() {
     networkNodePickerGroup,
   ];
 
-  const externalGroups: PickerGroup[] = [
+  const hardwareSourceRebindGroups: PickerGroup[] = [
+    {
+      title: "麦克风 / 输入设备 (Microphone)",
+      options: captureDevices
+        .filter((d) => d.category === "input_mic")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <MicIcon />,
+        })),
+    },
+    {
+      title: "回环输入设备 (Capture)",
+      options: captureDevices
+        .filter((d) => d.category === "input_loopback")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <LoopbackIcon />,
+        })),
+    },
+    {
+      title: "虚拟设备 (Virtual Device)",
+      options: captureDevices
+        .filter((d) => d.category === "input_virtual")
+        .map((d) => ({
+          value: d.id,
+          label: d.name,
+          hint: deviceAvailabilityLabel(d),
+          disabled: !isDeviceSelectable(d),
+          icon: <VirtualIcon />,
+        })),
+    },
+    {
+      title: "播放设备回环 (Render Loopback)",
+      options: renderDevices.map((d) => ({
+        value: d.id,
+        label: d.name,
+        hint: deviceAvailabilityLabel(d),
+        disabled: !isDeviceSelectable(d),
+        icon: <LoopbackIcon />,
+      })),
+    },
+  ];
+
+  const hardwareExternalRebindGroups: PickerGroup[] = [
     {
       title: "物理输出 (External Outputs)",
       options: renderDevices.map((d) => ({
@@ -365,6 +423,10 @@ function App() {
         disabled: !isDeviceSelectable(d),
       })),
     },
+  ];
+
+  const externalGroups: PickerGroup[] = [
+    ...hardwareExternalRebindGroups,
     networkNodePickerGroup,
   ];
 
@@ -373,6 +435,13 @@ function App() {
     for (const d of renderDevices) m.set(d.id, d);
     return m;
   }, [renderDevices]);
+
+  const sourceDeviceById = useMemo(() => {
+    const m = new Map<string, (typeof captureDevices)[number]>();
+    for (const d of captureDevices) m.set(d.id, d);
+    for (const d of renderDevices) m.set(d.id, d);
+    return m;
+  }, [captureDevices, renderDevices]);
 
   // ---------- 连线交互 ----------
 
@@ -448,6 +517,7 @@ function App() {
   /** 键盘 Delete 删除当前选中项（在重命名输入框等可编辑元素聚焦时跳过，
    * 让 Delete/Backspace 走正常的字符编辑；否则在重命名时按一下就删整张卡片）。 */
   useEffect(() => {
+    if (activeView !== "router") return;
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
       if (target) {
@@ -466,7 +536,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedCard, selectedWireId]);
+  }, [activeView, selectedCard, selectedWireId]);
 
   /** 切换音源开关：对该音源所有 send 统一 enabled */
   async function handleToggleSource(sourceId: string, on: boolean) {
@@ -493,7 +563,10 @@ function App() {
       setManualDialogOpen(true);
       return;
     }
-    const [kind, id] = value.split(":", 2);
+    const sepIdx = value.indexOf(":");
+    if (sepIdx < 0) return;
+    const kind = value.slice(0, sepIdx);
+    const id = value.slice(sepIdx + 1);
     if (kind === "proc") {
       const pid = Number(id);
       const process = processes.find((p) => p.pid === pid);
@@ -538,25 +611,32 @@ function App() {
   }
 
   /** 为进程并行加载应用图标（data URI），供 Picker 和 SourceCard 使用。
-   *  同时从已保存的 source.executable_path 与当前活跃的音频进程加载，
-   *  这样即使进程当前没在播放声音，配置里有的路径也能显示图标。 */
+   *  仅拉取缓存中尚不存在的路径，并通过请求代次防并发乱序覆盖，增量合并结果。 */
   async function loadProcessIcons() {
+    const seq = ++iconReqSeqRef.current;
     try {
       const procs = await listAudioProcesses();
+      if (seq !== iconReqSeqRef.current) return;
       const procPaths = procs
         .filter((p) => p.executable_path)
         .map((p) => p.executable_path!);
       const sourcePaths = route.sources
         .filter((s) => s.executable_path)
         .map((s) => s.executable_path!);
-      const paths = Array.from(new Set([...procPaths, ...sourcePaths]));
+      const cached = procIconMapRef.current;
+      const missingPaths = Array.from(new Set([...procPaths, ...sourcePaths])).filter(
+        (path) => !(path in cached),
+      );
+      if (missingPaths.length === 0) return;
       const entries = await Promise.all(
-        paths.map(async (path) => {
+        missingPaths.map(async (path) => {
           const uri = await processIconDataUri(path);
           return [path, uri] as const;
         }),
       );
-      setProcIconMap(Object.fromEntries(entries));
+      if (seq !== iconReqSeqRef.current) return;
+      const patch = Object.fromEntries(entries);
+      setProcIconMap((prev) => ({ ...prev, ...patch }));
     } catch {
       /* 图标加载失败不影响主流程 */
     }
@@ -637,6 +717,7 @@ function App() {
                   <SourceCard
                     key={s.id}
                     source={s}
+                    device={s.endpoint_id ? sourceDeviceById.get(s.endpoint_id) : undefined}
                     route={route}
                     meterL={ml}
                     meterR={mr}
@@ -644,10 +725,19 @@ function App() {
                     isOn={isSourceEnabled(route, s.id)}
                     isSelected={selectedCard?.type === "source" && selectedCard.id === s.id}
                     silentHint={switchableProcessSources.get(s.id)?.candidates ?? null}
+                    rebindGroups={hardwareSourceRebindGroups}
                     onSwitchToDevice={(device) => void switchProcessSourceToDevice(s.id, device)}
+                    onRebindDevice={(deviceId) => {
+                      const target = sourceDeviceById.get(deviceId);
+                      if (target && isDeviceSelectable(target)) {
+                        void rebindSourceDevice(s.id, target, sourceKindForDevice(target));
+                      }
+                    }}
+                    onOpenRebind={() => void refreshDevices()}
                     onToggle={handleToggleSource}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, m) => void setSendMuted(sendId, m)}
+                    onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameSource(id, name)}
                     onSelect={() => setSelectedCard({ type: "source", id: s.id })}
                   />
@@ -718,9 +808,18 @@ function App() {
                     meterR={mr}
                     isOn={isExternalEnabled(route, ext.id)}
                     isSelected={selectedCard?.type === "external" && selectedCard.id === ext.id}
+                    rebindGroups={hardwareExternalRebindGroups}
+                    onRebindDevice={(deviceId) => {
+                      const target = deviceById.get(deviceId);
+                      if (target && isDeviceSelectable(target)) {
+                        void rebindExternalOutputDevice(ext.id, target);
+                      }
+                    }}
+                    onOpenRebind={() => void refreshDevices()}
                     onToggle={handleToggleExternal}
                     onSetGain={(sendId, g) => void setSendGain(sendId, g)}
                     onSetMuted={(sendId, muted) => void setSendMuted(sendId, muted)}
+                    onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameExternalOutput(id, name)}
                     onSelect={() => setSelectedCard({ type: "external", id: ext.id })}
                   />

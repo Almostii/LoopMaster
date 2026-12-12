@@ -73,8 +73,19 @@ impl EngineService {
         self.inner
             .engine
             .lock()
-            .expect("引擎锁未中毒")
+            .unwrap_or_else(|p| p.into_inner())
             .recv_network_handles()
+    }
+
+    /// 非阻塞轮询最近一次启动 session 的网络桥接句柄。
+    ///
+    /// 供壳层 `bridge-wait` 线程短持锁轮询，避免持锁阻塞 `recv()` 锁死引擎。
+    pub fn poll_network_handles(&self) -> Option<NetworkIoHandles> {
+        self.inner
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .try_recv_network_handles()
     }
 
     /// 非阻塞轮询监听抽头句柄（Phase 6.3）。
@@ -310,7 +321,7 @@ fn publish_transition(
     }
 }
 
-/// 收集路由图中全部稳定 endpoint ID（用于设备丢失/恢复事件）。
+/// 收集路由图中全部稳定本地设备 endpoint ID（用于设备丢失/恢复事件；跳过 VBAN 网络目标）。
 fn graph_endpoints(graph: &RouteGraph) -> Vec<EndpointId> {
     let mut endpoints = Vec::new();
     for source in &graph.sources {
@@ -319,6 +330,9 @@ fn graph_endpoints(graph: &RouteGraph) -> Vec<EndpointId> {
         }
     }
     for sink in &graph.sinks {
+        if sink.kind == loopmaster_audio_core::SinkKind::Vban {
+            continue;
+        }
         endpoints.push(sink.endpoint_id.clone());
     }
     endpoints
@@ -365,6 +379,7 @@ mod tests {
             process_id: Some(1),
             executable_path: None,
             stream_name: None,
+            device_name: None,
             display_name: id.into(),
         }
     }
@@ -384,6 +399,7 @@ mod tests {
             kind: loopmaster_audio_core::SinkKind::Device,
             stream_name: None,
             remote_addr: None,
+            device_name: None,
         }
     }
 

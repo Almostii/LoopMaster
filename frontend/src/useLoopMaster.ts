@@ -12,11 +12,13 @@ import {
   loadConfig,
   onDeviceLost,
   onDeviceRestored,
+  onDevicesRebound,
   onEngineStateChanged,
   onEngineStatsChanged,
   onNodeRemoved,
   onNodeResolved,
   onProcessRestored,
+  onStateRevisionChanged,
   requestReconnect,
   saveConfig,
   startEngine,
@@ -67,6 +69,8 @@ export function useLoopMaster() {
   });
 
   const busyRef = useRef(false);
+  const routeFetchSeqRef = useRef(0);
+  const saveTimerRef = useRef<number | null>(null);
   const engineStateRef = useRef(engineState);
   engineStateRef.current = engineState;
   // 本机节点 ID：用于从发现的局域网节点中排除本机自身（本机 Advertiser 的
@@ -98,12 +102,38 @@ export function useLoopMaster() {
   }, [showNotice]);
 
   const refreshRoute = useCallback(async () => {
+    const seq = ++routeFetchSeqRef.current;
     try {
-      setRoute(await getRouteSnapshot());
+      const snap = await getRouteSnapshot();
+      // 仅应用最新序号的快照，避免并发 SEND_OPS 响应乱序回写旧状态。
+      if (seq === routeFetchSeqRef.current) {
+        setRoute(snap);
+      }
     } catch (e) {
-      showNotice(formatError(e), "error");
+      if (seq === routeFetchSeqRef.current) {
+        showNotice(formatError(e), "error");
+      }
     }
   }, [showNotice]);
+
+  /** 防抖持久化：合并高频 send 参数微调（如拖动增益条），减少磁盘与 IPC 竞争。 */
+  const scheduleSaveConfig = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void saveConfig().catch(() => {});
+    }, 250);
+  }, []);
+
+  const flushSaveConfig = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    await saveConfig().catch(() => {});
+  }, []);
 
   const refreshEngineState = useCallback(async () => {
     try {
@@ -140,7 +170,10 @@ export function useLoopMaster() {
     "add_send",
     "add_send_to_output",
     "remove_send",
+    "set_send_channel_map",
     "replace_process_source_with_device",
+    "rebind_source_device",
+    "rebind_external_output_device",
   ]);
 
   // send 级热更新（enabled/muted/gain）：直接下发给运行中的引擎，不需重启，
@@ -152,11 +185,31 @@ export function useLoopMaster() {
     "set_send_gain",
   ]);
 
+  const restartEngineIfRunning = useCallback(
+    async (okMessage: string) => {
+      if (!engineStateRef.current.running) return;
+      try {
+        showNotice(`${okMessage}；引擎已重启以应用拓扑`);
+        await stopEngine();
+        await startEngine();
+      } catch (e) {
+        showNotice(formatError(e), "error");
+      } finally {
+        await refreshEngineState();
+      }
+    },
+    [showNotice, refreshEngineState],
+  );
+
   const runEdit = useCallback(
-    async (req: RouteEditRequest, okMessage: string) => {
+    async (
+      req: RouteEditRequest,
+      okMessage: string,
+      options?: { skipRestart?: boolean },
+    ) => {
       const isSend = SEND_OPS.has(req.op);
       if (!isSend) {
-        if (busyRef.current) return;
+        if (busyRef.current) return false;
         busyRef.current = true;
       }
       let succeeded = false;
@@ -167,7 +220,7 @@ export function useLoopMaster() {
           showNotice(okMessage);
         } else {
           const isTopology = TOPOLOGY_OPS.has(req.op);
-          if (isTopology && engineStateRef.current.running) {
+          if (isTopology && !options?.skipRestart && engineStateRef.current.running) {
             // 拓扑变更需重启引擎才生效，明确告知并自动重启。
             showNotice(`${okMessage}；引擎已重启以应用拓扑`);
             await stopEngine();
@@ -181,14 +234,19 @@ export function useLoopMaster() {
         showNotice(formatError(e), "error");
       } finally {
         if (!isSend) busyRef.current = false;
-        // 只有编辑和运行态同步都成功后才持久化。
-        if (succeeded) await saveConfig().catch(() => {});
+        // 只有编辑和运行态同步都成功后才持久化；send 热更新走防抖写盘避免并发竞态。
+        if (succeeded) {
+          if (isSend) scheduleSaveConfig();
+          else await flushSaveConfig();
+        }
         await refreshRoute();
-        await refreshEngineState();
+        if (!isSend) {
+          await refreshEngineState();
+        }
       }
       return succeeded;
     },
-    [showNotice, refreshRoute, refreshEngineState, stopEngine, startEngine],
+    [showNotice, refreshRoute, refreshEngineState, scheduleSaveConfig, flushSaveConfig],
   );
 
   // ---------- 引擎控制 ----------
@@ -229,7 +287,7 @@ export function useLoopMaster() {
   // ---------- 拓扑编辑 ----------
 
 
-  /** 新增音源并自动连到第一个输出通道（若该音源尚无连线）。 */
+  /** 新增音源并自动连到第一个输出通道（若该音源尚无连线）；合并为单次引擎重启。 */
   const addSourceWithAutoConnect = useCallback(
     async (
       req: { kind: "process_loopback" | "device_capture" | "device_loopback" | "vban"; display_name: string; endpoint_id: string | null; process_id: number | null; executable_path?: string | null; stream_name?: string | null },
@@ -246,10 +304,11 @@ export function useLoopMaster() {
           executable_path: req.executable_path ?? null,
           stream_name: req.stream_name ?? null,
         },
-        "已添加音源（拓扑变更需重启引擎生效）",
+        "已添加音源",
+        { skipRestart: true },
       );
       if (!added) return;
-      // 新建音源后，若已存在输出通道且该音源尚无连线，则自动连到第一个输出通道
+      // 新建音源后，若已存在输出通道且该音源尚无连线，则自动连到第一个输出通道并在最后重启一次引擎。
       const snap = await getRouteSnapshot();
       const hasSend = snap.sends.some((s) => s.source === srcId);
       if (!hasSend && snap.output_channels.length > 0) {
@@ -260,11 +319,13 @@ export function useLoopMaster() {
             source_id: srcId,
             output_channel_id: snap.output_channels[0].id,
           },
-          "已添加连线（拓扑变更需重启引擎生效）",
+          "已添加音源并自动连线",
         );
+      } else {
+        await restartEngineIfRunning("已添加音源");
       }
     },
-    [runEdit],
+    [runEdit, restartEngineIfRunning],
   );
 
 function cleanProcessName(name: string): string {
@@ -301,10 +362,11 @@ function cleanProcessName(name: string): string {
           process_id: null,
           executable_path: undefined,
         },
-        "已添加音源（拓扑变更需重启引擎生效）",
+        "已添加音源",
+        { skipRestart: true },
       );
       if (!added) return null;
-      // 新建音源后，若已存在输出通道且该音源尚无连线，则自动连到第一个输出通道
+      // 新建音源后，若已存在输出通道且该音源尚无连线，则自动连到第一个输出通道并在最后重启一次引擎。
       const snap = await getRouteSnapshot();
       const hasSend = snap.sends.some((s) => s.source === srcId);
       if (!hasSend && snap.output_channels.length > 0) {
@@ -315,12 +377,14 @@ function cleanProcessName(name: string): string {
             source_id: srcId,
             output_channel_id: snap.output_channels[0].id,
           },
-          "已添加连线（拓扑变更需重启引擎生效）",
+          "已添加音源并自动连线",
         );
+      } else {
+        await restartEngineIfRunning("已添加音源");
       }
       return srcId;
     },
-    [runEdit],
+    [runEdit, restartEngineIfRunning],
   );
 
   /** 从 VBAN 网络节点添加音源（接收远端音频）。 */
@@ -439,12 +503,12 @@ function cleanProcessName(name: string): string {
           endpoint_id: device.id,
           display_name: device.name,
         },
-        "已添加外部输出（拓扑变更需重启引擎生效）",
+        "已添加外部输出",
+        { skipRestart: true },
       );
       if (!added) return;
 
-      // 自动把新外部输出与第一个输出通道连线（若存在且尚未连线）。
-      // 该 send 与 add_external_output 同属一次拓扑变更，start_engine 会重建引擎生效。
+      // 自动把新外部输出与第一个输出通道连线（若存在且尚未连线），合并为单次引擎重启。
       const latest = await getRouteSnapshot();
       const channel = latest.output_channels[0];
       const external = latest.external_outputs.find((output) => output.id === externalId);
@@ -455,10 +519,12 @@ function cleanProcessName(name: string): string {
         );
         if (!existing) {
           await addSendToOutput(channel.id, external.id);
+          return;
         }
       }
+      await restartEngineIfRunning("已添加外部输出");
     },
-    [runEdit, addSendToOutput],
+    [runEdit, addSendToOutput, restartEngineIfRunning],
   );
 
   /** 添加 VBAN 网络发送目标（把混音发送到远端节点）。 */
@@ -475,11 +541,12 @@ function cleanProcessName(name: string): string {
           stream_name: streamName,
           remote_addr: remoteAddr,
         },
-        "已添加网络输出（拓扑变更需重启引擎生效）",
+        "已添加网络输出",
+        { skipRestart: true },
       );
       if (!added) return;
 
-      // 自动连到第一个输出通道（若存在且尚未连线）。
+      // 自动连到第一个输出通道（若存在且尚未连线），合并为单次引擎重启。
       const latest = await getRouteSnapshot();
       const channel = latest.output_channels[0];
       const external = latest.external_outputs.find((output) => output.id === externalId);
@@ -489,10 +556,12 @@ function cleanProcessName(name: string): string {
         );
         if (!existing) {
           await addSendToOutput(channel.id, external.id);
+          return;
         }
       }
+      await restartEngineIfRunning("已添加网络输出");
     },
-    [runEdit, addSendToOutput],
+    [runEdit, addSendToOutput, restartEngineIfRunning],
   );
 
   // ---------- 默认拓扑初始化 ----------
@@ -641,19 +710,70 @@ function cleanProcessName(name: string): string {
     [runEdit],
   );
 
+  /** 手动重新绑定硬件音源的 WASAPI endpoint，保留全部连线、增益、静音与通道映射。 */
+  const rebindSourceDevice = useCallback(
+    async (
+      sourceId: string,
+      device: DeviceBrief,
+      kind: "device_capture" | "device_loopback",
+    ) => {
+      await runEdit(
+        {
+          op: "rebind_source_device",
+          id: sourceId,
+          kind,
+          endpoint_id: device.id,
+          device_name: device.name,
+        },
+        `已重新绑定音源为「${device.name}」并保留全部连线参数`,
+      );
+    },
+    [runEdit],
+  );
+
+  /** 手动重新绑定硬件外部输出的 WASAPI endpoint，保留全部连线、增益、静音与通道映射。 */
+  const rebindExternalOutputDevice = useCallback(
+    async (externalId: string, device: DeviceBrief) => {
+      await runEdit(
+        {
+          op: "rebind_external_output_device",
+          id: externalId,
+          endpoint_id: device.id,
+          device_name: device.name,
+        },
+        `已重新绑定输出为「${device.name}」并保留全部连线参数`,
+      );
+    },
+    [runEdit],
+  );
+
   // ---------- 事件订阅 ----------
 
   useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    const register = (p: Promise<() => void>) => {
+      void p.then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisteners.push(fn);
+        }
+      });
+    };
+
     void (async () => {
       // 1) 设备/进程/引擎状态先行刷新（loadConfig 不依赖它们）。
       await Promise.all([refreshDevices(), refreshProcesses(), refreshEngineState()]);
+      if (!active) return;
       // 2) 尝试加载上次保存的路由配置。
       let loaded = false;
       try {
         loaded = await loadConfig();
       } catch (e) {
-        showNotice(formatError(e), "error");
+        if (active) showNotice(formatError(e), "error");
       }
+      if (!active) return;
       if (loaded) {
         // 已加载配置：直接刷新快照，不建立默认拓扑。
         await refreshRoute();
@@ -666,54 +786,104 @@ function cleanProcessName(name: string): string {
       }
     })();
 
-    const unState = onEngineStateChanged((payload) => {
-      // 状态事件仅携带 state/running；failed/last_error 等完整失败详情
-      // 需重新拉取引擎状态快照，确保失败界面正确刷新。
-      void refreshEngineState();
-      const labels: Record<string, string> = {
-        stopped: "已停止",
-        running: "运行中",
-        degraded: "设备异常",
-        reconnecting: "正在重连",
-        failed: "启动失败",
-      };
-      setNotice({
-        text: `引擎状态：${labels[payload.state] ?? payload.state}`,
-        kind: payload.state === "failed" || payload.state === "degraded" ? "error" : "info",
-      });
-    });
-    const unStats = onEngineStatsChanged((payload) => setStats(payload));
-    const unLost = onDeviceLost((endpointId) =>
-      setNotice({ text: `设备已丢失：${endpointId}`, kind: "error" }),
+    register(
+      onEngineStateChanged((payload) => {
+        if (!active) return;
+        // 状态事件仅携带 state/running；failed/last_error 等完整失败详情
+        // 需重新拉取引擎状态快照，确保失败界面正确刷新。
+        void refreshEngineState();
+        const labels: Record<string, string> = {
+          stopped: "已停止",
+          running: "运行中",
+          degraded: "设备异常",
+          reconnecting: "正在重连",
+          failed: "启动失败",
+        };
+        setNotice({
+          text: `引擎状态：${labels[payload.state] ?? payload.state}`,
+          kind: payload.state === "failed" || payload.state === "degraded" ? "error" : "info",
+        });
+      }),
     );
-    const unRestored = onDeviceRestored((endpointId) =>
-      setNotice({ text: `设备已恢复：${endpointId}`, kind: "info" }),
+    register(
+      onEngineStatsChanged((payload) => {
+        if (active) setStats(payload);
+      }),
     );
-    const unProcess = onProcessRestored((_sourceId, pid) => {
-      setNotice({ text: `进程声源已重新连接 (PID ${pid})`, kind: "info" });
-      void refreshAll();
-      // 引擎运行中：PID 已变，需重启以用新 PID 重建捕获流
-      if (engineStateRef.current.running) {
-        void doStartEngine();
-      }
-    });
+    register(
+      onDeviceLost((endpointId) => {
+        if (active) setNotice({ text: `设备已丢失：${endpointId}`, kind: "error" });
+      }),
+    );
+    register(
+      onDeviceRestored((endpointId) => {
+        if (active) setNotice({ text: `设备已恢复：${endpointId}`, kind: "info" });
+      }),
+    );
+    register(
+      onDevicesRebound((items) => {
+        if (!active || items.length === 0) return;
+        const preview = items
+          .slice(0, 2)
+          .map((item) => item.display_name)
+          .join("、");
+        const suffix = items.length > 2 ? ` 等 ${items.length} 个设备` : "";
+        setNotice({
+          text: `已自动重绑硬件设备：${preview}${suffix}`,
+          kind: "info",
+        });
+        void refreshDevices();
+        void refreshRoute();
+      }),
+    );
+    register(
+      onProcessRestored((_sourceId, pid) => {
+        if (!active) return;
+        setNotice({ text: `进程声源已重新连接 (PID ${pid})`, kind: "info" });
+        void refreshAll();
+        // 引擎运行中：PID 已变，需重启以用新 PID 重建捕获流
+        if (engineStateRef.current.running) {
+          void doStartEngine();
+        }
+      }),
+    );
+    // 权威状态 revision 变更（含远程 Web 控制台修改增益/静音/连线）：防抖同步桌面视图。
+    let revSyncTimer: number | null = null;
+    register(
+      onStateRevisionChanged(() => {
+        if (!active) return;
+        if (revSyncTimer !== null) window.clearTimeout(revSyncTimer);
+        revSyncTimer = window.setTimeout(() => {
+          revSyncTimer = null;
+          if (active && !busyRef.current) {
+            void refreshRoute();
+          }
+        }, 100);
+      }),
+    );
     // 局域网 VBAN 节点上线/下线，维护 networkNodes（排除本机自身）。
-    const unNodeResolved = onNodeResolved((node) => {
-      if (node.node_id === localNodeIdRef.current) return; // 本机，忽略
-      setNetworkNodes((prev) => {
-        const exists = prev.some((n) => n.node_id === node.node_id);
-        if (exists) return prev.map((n) => (n.node_id === node.node_id ? node : n));
-        return [...prev, node];
-      });
-    });
-    const unNodeRemoved = onNodeRemoved((nodeId) => {
-      setNetworkNodes((prev) => prev.filter((n) => n.node_id !== nodeId));
-    });
+    register(
+      onNodeResolved((node) => {
+        if (!active || node.node_id === localNodeIdRef.current) return; // 本机，忽略
+        setNetworkNodes((prev) => {
+          const exists = prev.some((n) => n.node_id === node.node_id);
+          if (exists) return prev.map((n) => (n.node_id === node.node_id ? node : n));
+          return [...prev, node];
+        });
+      }),
+    );
+    register(
+      onNodeRemoved((nodeId) => {
+        if (!active) return;
+        setNetworkNodes((prev) => prev.filter((n) => n.node_id !== nodeId));
+      }),
+    );
 
     // 初始拉取：先取本机身份（用于排除自身），再拉节点快照。
     void (async () => {
       try {
         const id = await getNodeIdentity();
+        if (!active) return;
         localNodeIdRef.current = id.node_id;
         // 清理身份拉取期间可能混入的本机节点。
         setNetworkNodes((prev) => prev.filter((n) => n.node_id !== id.node_id));
@@ -722,6 +892,7 @@ function cleanProcessName(name: string): string {
       }
       try {
         const list = await getNetworkNodes();
+        if (!active) return;
         setNetworkNodes(list.filter((n) => n.node_id !== localNodeIdRef.current));
       } catch {
         /* 节点拉取失败保持空 */
@@ -729,15 +900,15 @@ function cleanProcessName(name: string): string {
     })();
 
     return () => {
-      void unState.then((fn) => fn());
-      void unStats.then((fn) => fn());
-      void unLost.then((fn) => fn());
-      void unRestored.then((fn) => fn());
-      void unProcess.then((fn) => fn());
-      void unNodeResolved.then((fn) => fn());
-      void unNodeRemoved.then((fn) => fn());
+      active = false;
+      if (revSyncTimer !== null) window.clearTimeout(revSyncTimer);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      for (const fn of unlisteners) fn();
     };
-  }, [refreshAll, refreshEngineState, doStartEngine]);
+  }, [refreshAll, refreshDevices, refreshProcesses, refreshRoute, refreshEngineState, ensureDefaultTopology, showNotice, doStartEngine]);
 
   const meterLevel = useMemo(() => {
     if (!stats) return 0;
@@ -806,18 +977,23 @@ function cleanProcessName(name: string): string {
     }
   }, []);
 
-  /** 更新应用设置并持久化，成功后同步本地 state。 */
+  /** 更新应用设置并持久化，成功后同步本地 state；失败时弹出错误提示。 */
   const updateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const next = await apiUpdateSettings({
-        theme: patch.theme,
-        start_on_boot: patch.start_on_boot,
-        launch_hidden: patch.launch_hidden,
-      });
-      setSettings(next);
-      return next;
+      try {
+        const next = await apiUpdateSettings({
+          theme: patch.theme,
+          start_on_boot: patch.start_on_boot,
+          launch_hidden: patch.launch_hidden,
+        });
+        setSettings(next);
+        return next;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return null;
+      }
     },
-    [],
+    [showNotice],
   );
 
   return {
@@ -850,6 +1026,8 @@ function cleanProcessName(name: string): string {
     addSourceFromDevice,
     addVbanSource,
     switchProcessSourceToDevice,
+    rebindSourceDevice,
+    rebindExternalOutputDevice,
     addOutputChannel,
     addExternalOutput,
     addVbanExternalOutput,

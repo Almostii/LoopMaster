@@ -9,9 +9,17 @@
 //!   证书，客户端无需任何操作；
 //! - 仅 HTTPS/WSS（rustls），不提供明文 HTTP 回退。
 
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TLS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 精确 CA Subject 匹配，避免使用宽泛 `*LoopMaster*` 通配误删无关证书。
+#[cfg(windows)]
+const CA_SUBJECT_EXACT: &str = "CN=LoopMaster Local CA";
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, Ia5String, IsCa, KeyPair, SanType,
@@ -92,7 +100,7 @@ pub fn local_ca_status(tls_dir: &Path) -> CaTrustStatus {
                 "$present = @($store.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count",
                 "if ($present -gt 0) { 'installed' } else { 'not_installed' }",
             ],
-            &ca_path,
+            Some(&ca_path),
         );
         match run_powershell(&script) {
             Ok(stdout) if stdout.trim() == "installed" => CaTrustStatus {
@@ -142,13 +150,15 @@ pub fn install_local_ca(tls_dir: &Path) -> Result<CaTrustStatus, super::WebServe
         let script = store_script(
             "ReadWrite",
             &[
-                "$stale = @($store.Certificates | Where-Object { $_.Subject -like '*LoopMaster*' -and $_.Thumbprint -ne $cert.Thumbprint })",
+                &format!(
+                    "$stale = @($store.Certificates | Where-Object {{ $_.Subject -eq '{CA_SUBJECT_EXACT}' -and $_.Thumbprint -ne $cert.Thumbprint }})"
+                ),
                 "foreach ($item in $stale) { $store.Remove($item) }",
                 "$present = @($store.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count",
                 "if ($present -eq 0) { $store.Add($cert) }",
                 "'installed'",
             ],
-            &ca_path,
+            Some(&ca_path),
         );
         run_powershell(&script)
             .map_err(|e| super::WebServerError::Tls(format!("安装根证书失败: {e}")))?;
@@ -167,19 +177,27 @@ pub fn remove_local_ca(tls_dir: &Path) -> Result<CaTrustStatus, super::WebServer
     #[cfg(windows)]
     {
         let ca_path = tls_dir.join(CA_CERT_FILE);
+        let has_ca_file = ca_path.is_file();
+        let filter = if has_ca_file {
+            format!(
+                "$matches = @($store.Certificates | Where-Object {{ $_.Thumbprint -eq $cert.Thumbprint -or $_.Subject -eq '{CA_SUBJECT_EXACT}' }})"
+            )
+        } else {
+            format!(
+                "$matches = @($store.Certificates | Where-Object {{ $_.Subject -eq '{CA_SUBJECT_EXACT}' }})"
+            )
+        };
         let script = store_script(
             "ReadWrite",
             &[
-                "$matches = @($store.Certificates | Where-Object { $_.Subject -like '*LoopMaster*' })",
+                &filter,
                 "foreach ($item in $matches) { $store.Remove($item) }",
                 "'removed'",
             ],
-            &ca_path,
+            has_ca_file.then_some(ca_path.as_path()),
         );
-        if ca_path.is_file() {
-            run_powershell(&script)
-                .map_err(|e| super::WebServerError::Tls(format!("移除根证书失败: {e}")))?;
-        }
+        run_powershell(&script)
+            .map_err(|e| super::WebServerError::Tls(format!("移除根证书失败: {e}")))?;
         Ok(local_ca_status(tls_dir))
     }
     #[cfg(not(windows))]
@@ -193,21 +211,22 @@ pub fn remove_local_ca(tls_dir: &Path) -> Result<CaTrustStatus, super::WebServer
 
 /// 组装操作 `Cert:\CurrentUser\Root` 的 PowerShell 脚本。
 ///
-/// `body` 为已打开存储后可执行的语句（脚本自带 `$cert` / `$store` 与 try/finally）。
+/// `body` 为已打开存储后可执行的语句（脚本自带可选 `$cert`、`$store` 与 try/finally）。
 #[cfg(windows)]
-fn store_script(open_mode: &str, body: &[&str], ca_path: &Path) -> String {
-    let mut lines: Vec<String> = vec![
-        "$ErrorActionPreference = 'Stop'".to_owned(),
-        format!(
+fn store_script(open_mode: &str, body: &[&str], ca_path: Option<&Path>) -> String {
+    let mut lines: Vec<String> = vec!["$ErrorActionPreference = 'Stop'".to_owned()];
+    if let Some(ca_path) = ca_path {
+        lines.push(format!(
             "$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new('{}')",
             ca_path.display().to_string().replace('\'', "''")
-        ),
-        format!(
-            "$store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')"
-        ),
-        format!("$store.Open('{open_mode}')"),
-        "try {".to_owned(),
-    ];
+        ));
+    }
+    lines.push(
+        "$store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')"
+            .to_owned(),
+    );
+    lines.push(format!("$store.Open('{open_mode}')"));
+    lines.push("try {".to_owned());
     for line in body {
         lines.push(format!("  {line}"));
     }
@@ -215,11 +234,28 @@ fn store_script(open_mode: &str, body: &[&str], ca_path: &Path) -> String {
     lines.join("\r\n")
 }
 
-/// 执行 PowerShell 脚本（脚本写入临时文件，避免多层引号转义）。
+/// 临时脚本 RAII 清理守卫，确保无论命令成功、失败还是早退均删除脚本。
+#[cfg(windows)]
+struct TempFileGuard(PathBuf);
+
+#[cfg(windows)]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 执行 PowerShell 脚本（使用唯一临时脚本路径 + RAII 自动清理，避免并发碰撞）。
 #[cfg(windows)]
 fn run_powershell(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
-    let script_path = std::env::temp_dir().join("loopmaster-ca-store.ps1");
+    let seq = TLS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let script_path = std::env::temp_dir().join(format!(
+        "loopmaster-ca-store-{}-{}.ps1",
+        std::process::id(),
+        seq
+    ));
+    let _guard = TempFileGuard(script_path.clone());
     std::fs::write(&script_path, script).map_err(|e| format!("写入脚本失败: {e}"))?;
     let output = std::process::Command::new("powershell")
         .args([
@@ -233,7 +269,6 @@ fn run_powershell(script: &str) -> Result<String, String> {
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：抑制控制台窗口闪现
         .output()
         .map_err(|e| format!("执行 PowerShell 失败: {e}"))?;
-    let _ = std::fs::remove_file(&script_path);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("PowerShell 返回失败: {}", stderr.trim()));
@@ -252,9 +287,9 @@ pub fn ensure_tls_material(
     std::fs::create_dir_all(tls_dir)
         .map_err(|e| super::WebServerError::Tls(format!("创建 TLS 目录失败: {e}")))?;
 
-    let ca = ensure_ca(tls_dir)?;
+    let (ca, ca_regenerated) = ensure_ca(tls_dir)?;
     let ips = host_ips.unwrap_or_else(default_host_ips);
-    ensure_server_cert(tls_dir, ca, &ips)?;
+    ensure_server_cert(tls_dir, ca, &ips, ca_regenerated)?;
 
     Ok(TlsMaterial {
         cert_path: tls_dir.join(SERVER_CERT_FILE),
@@ -274,45 +309,46 @@ fn default_host_ips() -> Vec<IpAddr> {
     ips
 }
 
-/// 确保本地根 CA 存在；缺失时生成并落盘，存在时从 PEM 恢复。
-fn ensure_ca(tls_dir: &Path) -> Result<Ca, super::WebServerError> {
+/// 确保本地根 CA 存在且未临近过期；缺失、损坏或剩余有效期不足阈值时重新生成。
+/// 返回 `(Ca, regenerated)`，供服务器证书决定是否必须重签。
+fn ensure_ca(tls_dir: &Path) -> Result<(Ca, bool), super::WebServerError> {
     let cert_path = tls_dir.join(CA_CERT_FILE);
     let key_path = tls_dir.join(CA_KEY_FILE);
-    match (
+    if let (Ok(cert_pem), Ok(key_pem)) = (
         std::fs::read_to_string(&cert_path),
         std::fs::read_to_string(&key_path),
     ) {
-        (Ok(cert_pem), Ok(key_pem)) => {
-            let key = KeyPair::from_pem(&key_pem)
-                .map_err(|e| super::WebServerError::Tls(format!("恢复 CA 私钥失败: {e}")))?;
-            // 从 PEM 恢复既有 CA 参数（含原序列号与有效期）+ 既有私钥重建签发器；
-            // 同参数同密钥重签结果与原证书一致。
-            let params = CertificateParams::from_ca_cert_pem(&cert_pem)
-                .map_err(|e| super::WebServerError::Tls(format!("解析 CA 证书失败: {e}")))?;
-            let cert = params
-                .self_signed(&key)
-                .map_err(|e| super::WebServerError::Tls(format!("恢复 CA 证书失败: {e}")))?;
-            Ok(Ca { cert, key })
-        }
-        _ => {
-            let key = KeyPair::generate()
-                .map_err(|e| super::WebServerError::Tls(format!("生成 CA 私钥失败: {e}")))?;
-            let mut params = CertificateParams::default();
-            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            params
-                .distinguished_name
-                .push(DnType::CommonName, "LoopMaster Local CA");
-            let now = OffsetDateTime::now_utc();
-            params.not_before = now - time::Duration::days(1);
-            params.not_after = now + to_time_duration(CA_VALIDITY);
-            let cert = params
-                .self_signed(&key)
-                .map_err(|e| super::WebServerError::Tls(format!("自签 CA 失败: {e}")))?;
-            write_private(&cert_path, cert.pem())?;
-            write_private(&key_path, key.serialize_pem())?;
-            Ok(Ca { cert, key })
+        if let (Ok(key), Ok(params)) = (
+            KeyPair::from_pem(&key_pem),
+            CertificateParams::from_ca_cert_pem(&cert_pem),
+        ) {
+            let min_valid_until = OffsetDateTime::now_utc() + to_time_duration(REISSUE_THRESHOLD);
+            if params.not_after > min_valid_until {
+                // 从 PEM 恢复既有 CA 参数（含原序列号与有效期）+ 既有私钥重建签发器。
+                let cert = params
+                    .self_signed(&key)
+                    .map_err(|e| super::WebServerError::Tls(format!("恢复 CA 证书失败: {e}")))?;
+                return Ok((Ca { cert, key }, false));
+            }
         }
     }
+
+    let key = KeyPair::generate()
+        .map_err(|e| super::WebServerError::Tls(format!("生成 CA 私钥失败: {e}")))?;
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "LoopMaster Local CA");
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + to_time_duration(CA_VALIDITY);
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| super::WebServerError::Tls(format!("自签 CA 失败: {e}")))?;
+    write_atomic(&cert_path, cert.pem().as_bytes(), false)?;
+    write_atomic(&key_path, key.serialize_pem().as_bytes(), true)?;
+    Ok((Ca { cert, key }, true))
 }
 
 /// 本地根 CA（签发器）。
@@ -321,8 +357,13 @@ struct Ca {
     key: KeyPair,
 }
 
-/// 确保服务器证书就绪：缺失、IP 集合变化或临近过期时重签。
-fn ensure_server_cert(tls_dir: &Path, ca: Ca, ips: &[IpAddr]) -> Result<(), super::WebServerError> {
+/// 确保服务器证书就绪：缺失、IP 集合变化、CA 轮换或临近过期时重签。
+fn ensure_server_cert(
+    tls_dir: &Path,
+    ca: Ca,
+    ips: &[IpAddr],
+    force_reissue: bool,
+) -> Result<(), super::WebServerError> {
     let cert_path = tls_dir.join(SERVER_CERT_FILE);
     let key_path = tls_dir.join(SERVER_KEY_FILE);
     let meta_path = tls_dir.join(SERVER_META_FILE);
@@ -336,13 +377,14 @@ fn ensure_server_cert(tls_dir: &Path, ca: Ca, ips: &[IpAddr]) -> Result<(), supe
     let meta = std::fs::read_to_string(&meta_path)
         .ok()
         .and_then(|text| serde_json::from_str::<ServerCertMeta>(&text).ok());
-    let needs_reissue = match meta {
-        Some(meta) => {
-            meta.ips != ips_text
-                || now_unix + REISSUE_THRESHOLD.as_secs() as i64 >= meta.not_after_unix
-        }
-        None => true,
-    };
+    let needs_reissue = force_reissue
+        || match meta {
+            Some(meta) => {
+                meta.ips != ips_text
+                    || now_unix + REISSUE_THRESHOLD.as_secs() as i64 >= meta.not_after_unix
+            }
+            None => true,
+        };
     if !needs_reissue && cert_path.is_file() && key_path.is_file() {
         return Ok(());
     }
@@ -367,18 +409,15 @@ fn ensure_server_cert(tls_dir: &Path, ca: Ca, ips: &[IpAddr]) -> Result<(), supe
         .signed_by(&key, &ca.cert, &ca.key)
         .map_err(|e| super::WebServerError::Tls(format!("签发服务器证书失败: {e}")))?;
 
-    write_private(&cert_path, cert.pem())?;
-    write_private(&key_path, key.serialize_pem())?;
+    write_atomic(&cert_path, cert.pem().as_bytes(), false)?;
+    write_atomic(&key_path, key.serialize_pem().as_bytes(), true)?;
     let meta = ServerCertMeta {
         ips: ips_text,
         not_after_unix: (now + to_time_duration(SERVER_CERT_VALIDITY)).unix_timestamp(),
     };
-    std::fs::write(
-        &meta_path,
-        serde_json::to_vec_pretty(&meta)
-            .map_err(|e| super::WebServerError::Tls(format!("序列化证书元数据失败: {e}")))?,
-    )
-    .map_err(|e| super::WebServerError::Tls(format!("写入证书元数据失败: {e}")))?;
+    let meta_bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| super::WebServerError::Tls(format!("序列化证书元数据失败: {e}")))?;
+    write_atomic(&meta_path, &meta_bytes, false)?;
     Ok(())
 }
 
@@ -387,10 +426,89 @@ fn to_time_duration(duration: Duration) -> time::Duration {
     time::Duration::seconds(duration.as_secs() as i64)
 }
 
-/// 写入秘密材料（CA/服务器私钥与证书），失败即报错，不允许静默半成品。
-fn write_private(path: &Path, contents: String) -> Result<(), super::WebServerError> {
-    std::fs::write(path, contents)
-        .map_err(|e| super::WebServerError::Tls(format!("写入 {} 失败: {e}", path.display())))
+/// 原子写入 TLS 材料（唯一临时文件 + `sync_all` + `rename`），私钥文件额外收紧本机权限。
+fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    restrict_acl: bool,
+) -> Result<(), super::WebServerError> {
+    let seq = TLS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(super::WebServerError::Tls(format!(
+            "写入 {} 失败: {e}",
+            path.display()
+        )));
+    }
+    if restrict_acl {
+        restrict_private_key_acl(path);
+    }
+    Ok(())
+}
+
+/// 解析并缓存当前 Windows 用户 SID（如 `S-1-5-21-...`），避免按用户名传给 `icacls` 时
+/// 因主机名与用户名同名或微软账号别名导致授权失败而锁死私钥文件。
+#[cfg(windows)]
+fn current_user_sid() -> Option<&'static str> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| {
+        let output = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let sid = text
+            .trim()
+            .rsplit(',')
+            .next()?
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        sid.starts_with("S-1-").then_some(sid)
+    })
+    .as_deref()
+}
+
+/// 尽最大努力收紧私钥文件 ACL（Windows 仅保留当前用户 SID 与 SYSTEM 完全控制）。
+fn restrict_private_key_acl(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(sid) = current_user_sid() {
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("*{sid}:(F)"),
+                    "/grant:r",
+                    "*S-1-5-18:(F)",
+                ])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +612,32 @@ mod tests {
             server_before,
             std::fs::read(dir.join(SERVER_CERT_FILE)).unwrap()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_ca_is_regenerated_and_reissues_server_cert() {
+        let dir = temp_tls_dir("expired-ca");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 先写入一张已过期的 CA 与旧服务器证书
+        let old_key = KeyPair::generate().unwrap();
+        let mut expired = CertificateParams::default();
+        expired.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        expired
+            .distinguished_name
+            .push(DnType::CommonName, "LoopMaster Local CA");
+        let now = OffsetDateTime::now_utc();
+        expired.not_before = now - time::Duration::days(30);
+        expired.not_after = now - time::Duration::days(1);
+        let old_ca = expired.self_signed(&old_key).unwrap();
+        std::fs::write(dir.join(CA_CERT_FILE), old_ca.pem()).unwrap();
+        std::fs::write(dir.join(CA_KEY_FILE), old_key.serialize_pem()).unwrap();
+        let old_ca_bytes = std::fs::read(dir.join(CA_CERT_FILE)).unwrap();
+
+        ensure_tls_material(&dir, Some(fixed_ips())).unwrap();
+        let new_ca_bytes = std::fs::read(dir.join(CA_CERT_FILE)).unwrap();
+        assert_ne!(old_ca_bytes, new_ca_bytes, "已过期 CA 应自动重新签发");
+        assert!(dir.join(SERVER_CERT_FILE).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

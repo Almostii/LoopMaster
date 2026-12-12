@@ -1,6 +1,10 @@
 # 本地参考项目，不属于 LoopMaster Git 仓库
 /Library/
-/Doc/old
+
+# 嵌套私有文档仓与私有资料（独立 Git 仓库，物理隔离不进代码历史）
+/Doc/
+/AGENTS.md
+/prototype/
 
 # 本地依赖核对和临时验证目录
 /.tmp-*/

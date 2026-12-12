@@ -103,11 +103,12 @@ impl NetworkDiscovery {
         rx
     }
 
-    /// 启动后台监听线程。已在运行则无操作。
+    /// 启动后台监听线程。已在运行则无操作；支持 `shutdown()` 后再次重启。
     pub fn start(&mut self) -> Result<(), MdnsError> {
         if self.thread.is_some() {
             return Ok(());
         }
+        self.stop.store(false, std::sync::atomic::Ordering::Release);
         let state = Arc::clone(&self.state);
         let stop = Arc::clone(&self.stop);
         let mut browser = MdnsBrowser::new()?;
@@ -128,13 +129,11 @@ impl NetworkDiscovery {
                                     state_guard.nodes.remove(node_id);
                                 }
                             }
-                            // 读取当前订阅者快照后释放锁，再逐个发送。
-                            let subscribers: Vec<Sender<NetworkEvent>> =
-                                state_guard.subscribers.clone();
+                            // 发送事件并清理已关闭接收端的订阅者，防止长期运行内存泄漏。
+                            state_guard
+                                .subscribers
+                                .retain(|sub| sub.send(event.clone()).is_ok());
                             drop(state_guard);
-                            for sub in &subscribers {
-                                let _ = sub.send(event.clone());
-                            }
                         }
                         Ok(None) => thread::sleep(Duration::from_millis(100)),
                         Err(MdnsError::ChannelClosed) => break,

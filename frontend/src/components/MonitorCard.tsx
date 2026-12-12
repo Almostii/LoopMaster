@@ -2,7 +2,8 @@ import { useState } from "react";
 import { formatDb, sendsForExternal } from "../lib";
 import { DEVICE_STATUS_LABEL } from "../types";
 import type { DeviceBrief, ExternalOutputBrief, RouteProfileSnapshot } from "../types";
-import { LoopToggle, VuMeter } from "./ui";
+import PickerMenu, { type PickerGroup } from "./PickerMenu";
+import { ChannelMapEditor, LoopToggle, VuMeter } from "./ui";
 
 function stopProp(e: React.MouseEvent) {
   e.stopPropagation();
@@ -16,9 +17,13 @@ export default function MonitorCard({
   meterR,
   isOn,
   isSelected,
+  rebindGroups,
+  onRebindDevice,
+  onOpenRebind,
   onToggle,
   onSetGain,
   onSetMuted,
+  onSetChannelMap,
   onRename,
   onSelect,
 }: {
@@ -29,16 +34,30 @@ export default function MonitorCard({
   meterR: number;
   isOn: boolean;
   isSelected: boolean;
+  /** 硬件输出重绑候选设备分组 */
+  rebindGroups?: PickerGroup[];
+  onRebindDevice?: (deviceId: string) => void;
+  onOpenRebind?: () => void;
   onToggle: (externalId: string, on: boolean) => void;
   onSetGain: (sendId: string, gainDb: number) => void;
   onSetMuted: (sendId: string, muted: boolean) => void;
+  onSetChannelMap: (sendId: string, channelMap: [number, number][]) => void;
   onRename: (externalId: string, name: string) => void;
   onSelect: () => void;
 }) {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(external.display_name);
-  const statusLabel = device ? DEVICE_STATUS_LABEL[device.status] : "未知";
+  const isVban = external.kind === "vban";
+  const isUnavailable =
+    !isVban &&
+    (!device ||
+      device.flow !== "render" ||
+      device.status !== "active" ||
+      device.compatibility !== "render_ready");
+  const statusText = isVban
+    ? "网络输出 (VBAN)"
+    : `状态：${device ? DEVICE_STATUS_LABEL[device.status] : "不可用"}`;
   const sends = sendsForExternal(route, external.id);
 
   function commitName() {
@@ -53,7 +72,7 @@ export default function MonitorCard({
 
   return (
     <div
-      className={`node-card ${isOn ? "" : "is-disabled"} ${isSelected ? "is-selected" : ""}`}
+      className={`node-card ${isOn ? "" : "is-disabled"} ${isUnavailable ? "is-unavailable" : ""} ${isSelected ? "is-selected" : ""}`}
       onClick={(e) => {
         e.stopPropagation();
         onSelect();
@@ -109,7 +128,9 @@ export default function MonitorCard({
                   {external.display_name}
                 </span>
               )}
-              <span className="node-subtext">状态：{statusLabel}</span>
+              <span className={`node-subtext ${isUnavailable ? "is-unavailable" : ""}`}>
+                {statusText}
+              </span>
             </div>
           </div>
           <div onClick={stopProp}>
@@ -137,6 +158,25 @@ export default function MonitorCard({
             </div>
           </div>
 
+          {isUnavailable && rebindGroups && onRebindDevice && (
+            <div className="node-rebind-banner" onClick={stopProp}>
+              <div className="rebind-banner-title">
+                设备当前不可用（可能已拔出或重启后 ID 变更）
+              </div>
+              <PickerMenu
+                title="重新绑定输出设备"
+                trigger={
+                  <button type="button" className="rebind-btn">
+                    重新绑定设备…
+                  </button>
+                }
+                groups={rebindGroups}
+                onSelect={onRebindDevice}
+                onOpen={onOpenRebind}
+              />
+            </div>
+          )}
+
           <div
             className={`node-options-toggle ${optionsOpen ? "open" : ""}`}
             onClick={(e) => {
@@ -157,6 +197,22 @@ export default function MonitorCard({
             <span>Options</span>
           </div>
           <div className={`node-options-content ${optionsOpen ? "show" : ""}`} onClick={stopProp}>
+            {!isVban && rebindGroups && onRebindDevice && (
+              <div className="option-row option-rebind-row">
+                <span className="option-label">绑定设备</span>
+                <PickerMenu
+                  title="更换输出设备"
+                  trigger={
+                    <button type="button" className="rebind-inline-btn">
+                      更换设备…
+                    </button>
+                  }
+                  groups={rebindGroups}
+                  onSelect={onRebindDevice}
+                  onOpen={onOpenRebind}
+                />
+              </div>
+            )}
             {sends.length > 0 ? sends.map((send, index) => (
               <div className="send-options" key={send.id}>
                 <div className="send-options-title">连线 {index + 1}</div>
@@ -183,6 +239,10 @@ export default function MonitorCard({
                     onChange={(e) => onSetMuted(send.id, e.target.checked)}
                   />
                 </div>
+                <ChannelMapEditor
+                  channelMap={send.channel_map}
+                  onChange={(next) => onSetChannelMap(send.id, next)}
+                />
               </div>
             )) : (
               <span className="option-hint">尚未连线，无法设置增益</span>

@@ -195,6 +195,36 @@ pub struct AudioEngineStatus {
     pub stats: AudioEngineStats,
 }
 
+/// 单条 send 的无锁电平槽位：mixer 实时线程按序号原子写入，统计快照按需只读。
+struct SendMeterSlot {
+    id: String,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    rms_l: AtomicU32,
+    rms_r: AtomicU32,
+}
+
+impl SendMeterSlot {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            peak_l: AtomicU32::new(0),
+            peak_r: AtomicU32::new(0),
+            rms_l: AtomicU32::new(0),
+            rms_r: AtomicU32::new(0),
+        }
+    }
+}
+
+fn build_send_meter_table(plan: &MixerPlan) -> Arc<Vec<SendMeterSlot>> {
+    Arc::new(
+        plan.send_peaks()
+            .iter()
+            .map(|(id, _)| SendMeterSlot::new(id.0.clone()))
+            .collect(),
+    )
+}
+
 struct Counters {
     capture_packets: AtomicU64,
     captured_frames: AtomicU64,
@@ -215,15 +245,32 @@ struct Counters {
     rendered_peak: AtomicU32,
     rendered_non_silent_blocks: AtomicU64,
     monitor_tap_dropped_samples: AtomicU64,
-    /// 每条 send 的逐通道（L/R）输出峰值，随时间取最大值并衰减。
-    /// 用 Mutex<HashMap> 承载，因为需要按 send id 动态读写并整体快照。
-    send_peaks: Mutex<std::collections::HashMap<loopmaster_audio_core::SendId, [f32; 2]>>,
-    /// 每条 send 的逐通道（L/R）RMS，随 block 更新（与峰值同批）。
-    send_rms: Mutex<std::collections::HashMap<loopmaster_audio_core::SendId, [f32; 2]>>,
+    /// 当前路由计划的 send 电平原子表；仅在拓扑/plan 变更时替换 Arc，
+    /// mixer 10ms 热路径持有本地 Arc 副本直接原子写入，零锁零分配。
+    send_meters: Mutex<Arc<Vec<SendMeterSlot>>>,
 }
 
 impl Counters {
     fn snapshot(&self) -> AudioEngineStats {
+        let meters = Arc::clone(&self.send_meters.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut send_peaks = std::collections::HashMap::with_capacity(meters.len());
+        let mut send_rms = std::collections::HashMap::with_capacity(meters.len());
+        for slot in meters.iter() {
+            send_peaks.insert(
+                slot.id.clone(),
+                [
+                    f32::from_bits(slot.peak_l.load(Ordering::Relaxed)),
+                    f32::from_bits(slot.peak_r.load(Ordering::Relaxed)),
+                ],
+            );
+            send_rms.insert(
+                slot.id.clone(),
+                [
+                    f32::from_bits(slot.rms_l.load(Ordering::Relaxed)),
+                    f32::from_bits(slot.rms_r.load(Ordering::Relaxed)),
+                ],
+            );
+        }
         AudioEngineStats {
             capture_packets: self.capture_packets.load(Ordering::Relaxed),
             captured_frames: self.captured_frames.load(Ordering::Relaxed),
@@ -243,20 +290,8 @@ impl Counters {
             non_silent_packets: self.non_silent_packets.load(Ordering::Relaxed),
             rendered_peak: f32::from_bits(self.rendered_peak.load(Ordering::Relaxed)),
             rendered_non_silent_blocks: self.rendered_non_silent_blocks.load(Ordering::Relaxed),
-            send_peaks: self
-                .send_peaks
-                .lock()
-                .expect("峰值锁未中毒")
-                .iter()
-                .map(|(id, peaks)| (id.0.clone(), *peaks))
-                .collect(),
-            send_rms: self
-                .send_rms
-                .lock()
-                .expect("RMS 锁未中毒")
-                .iter()
-                .map(|(id, rms)| (id.0.clone(), *rms))
-                .collect(),
+            send_peaks,
+            send_rms,
             monitor_tap_dropped_samples: self.monitor_tap_dropped_samples.load(Ordering::Relaxed),
         }
     }
@@ -277,21 +312,30 @@ pub struct NetworkIoHandles {
 }
 
 /// 监听抽头（MonitorTap）端点：mixer worker → 媒体桥接（Web 监听）的
-/// 单 bus 丢旧 FIFO 通道。
+/// 单 bus 多订阅者丢旧 FIFO 扇出通道。
 ///
-/// 实时边界：mixer worker 侧只做一次原子读 +（有订阅者时）一次拷贝进
-/// 预分配 FIFO，无锁、无分配、不等待；无订阅者时零拷贝直接跳过。
-/// 消费侧（web runtime）通过 [`MonitorTapEndpoint::subscribe`] 取读取句柄，
-/// 句柄 Drop 时自动递减订阅计数。
+/// 实时边界：
+/// - 无订阅者时仅做一次原子读（零拷贝、零锁）；
+/// - 有订阅者时为每个订阅者维护独立 `LossyFifo`（满足 SPSC，避免多客户端
+///   同时监听同一 bus 互相抢读撕裂音频），实时写入全程 `try_lock` + `try_push`，
+///   遇锁竞争直接丢块计数，绝不阻塞 mixer worker；
+/// - 消费侧通过 [`MonitorTapEndpoint::subscribe`] 取读取句柄，Drop 时自动摘除。
+type MonitorTapSinkList = Vec<(u64, Arc<loopmaster_audio_core::LossyFifo>)>;
+
 #[derive(Clone)]
 pub struct MonitorTapEndpoint {
-    fifo: Arc<loopmaster_audio_core::LossyFifo>,
     subscribers: Arc<AtomicU64>,
+    sinks: Arc<Mutex<MonitorTapSinkList>>,
+    next_sub_id: Arc<AtomicU64>,
+    dropped_samples: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
 }
 
-/// 监听读取句柄：持有期间该 bus 的抽头保持激活（有拷贝）。
+/// 监听读取句柄：持有期间独占一份独立的 `LossyFifo`。
 pub struct MonitorTapReader {
     endpoint: MonitorTapEndpoint,
+    sub_id: u64,
+    fifo: Arc<loopmaster_audio_core::LossyFifo>,
 }
 
 impl MonitorTapEndpoint {
@@ -299,28 +343,54 @@ impl MonitorTapEndpoint {
     pub const CAPACITY_SAMPLES: usize = 4 * DEFAULT_BLOCK_FRAMES * INTERNAL_CHANNELS;
 
     pub fn new() -> Result<Self, loopmaster_audio_core::FifoConfigError> {
+        // 构造时校验一次容量合法性，保持既有错误契约。
+        let _ = loopmaster_audio_core::LossyFifo::new(Self::CAPACITY_SAMPLES)?;
         Ok(Self {
-            fifo: Arc::new(loopmaster_audio_core::LossyFifo::new(
-                Self::CAPACITY_SAMPLES,
-            )?),
             subscribers: Arc::new(AtomicU64::new(0)),
+            sinks: Arc::new(Mutex::new(Vec::new())),
+            next_sub_id: Arc::new(AtomicU64::new(1)),
+            dropped_samples: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// mixer worker 实时路径：有订阅者时写入 bus block（满时丢旧），
-    /// 返回丢弃样本数（无订阅者返回 0 且零拷贝）。
+    /// mixer worker 实时路径：有订阅者时非阻塞写入每路独立丢旧 FIFO，
+    /// 返回本次合计丢弃样本数（无订阅者返回 0 且零拷贝）。
     pub fn write_bus_block(&self, block: &[f32]) -> u64 {
-        if self.subscribers.load(Ordering::Acquire) == 0 {
+        let count = self.subscribers.load(Ordering::Acquire);
+        if count == 0 || block.is_empty() {
             return 0;
         }
-        self.fifo.push(block)
+        let Ok(sinks) = self.sinks.try_lock() else {
+            let dropped = block.len() as u64 * count;
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+            return dropped;
+        };
+        let mut dropped = 0u64;
+        for (_, fifo) in sinks.iter() {
+            dropped += fifo.try_push(block);
+        }
+        if dropped > 0 {
+            self.dropped_samples.fetch_add(dropped, Ordering::Relaxed);
+        }
+        dropped
     }
 
-    /// 消费侧订阅：订阅计数 +1，返回读取句柄。
+    /// 消费侧订阅：为调用方分配独立 `LossyFifo`，订阅计数 +1。
     pub fn subscribe(&self) -> MonitorTapReader {
+        let fifo = Arc::new(
+            loopmaster_audio_core::LossyFifo::new(Self::CAPACITY_SAMPLES)
+                .expect("CAPACITY_SAMPLES 恒大于 0"),
+        );
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.push((sub_id, Arc::clone(&fifo)));
         self.subscribers.fetch_add(1, Ordering::AcqRel);
+        drop(sinks);
         MonitorTapReader {
             endpoint: self.clone(),
+            sub_id,
+            fifo,
         }
     }
 
@@ -331,25 +401,49 @@ impl MonitorTapEndpoint {
 
     /// 累计丢弃样本数。
     pub fn dropped_samples(&self) -> u64 {
-        self.fifo.dropped_samples()
+        self.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    /// 标记该抽头对应的引擎 session 已结束，通知所有读取端退出轮询。
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// 抽头是否已随旧引擎 session 关闭。
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
 impl MonitorTapReader {
     /// 非阻塞读取至多 `out.len()` 个样本，返回实际读取数。
     pub fn pop(&self, out: &mut [f32]) -> usize {
-        self.endpoint.fifo.pop(out)
+        self.fifo.pop(out)
     }
 
     /// 当前可读样本数。
     pub fn available_samples(&self) -> usize {
-        self.endpoint.fifo.available_samples()
+        self.fifo.available_samples()
+    }
+
+    /// 对应抽头是否已关闭（引擎停止或重建 session 后返回 `true`）。
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.is_closed()
     }
 }
 
 impl Drop for MonitorTapReader {
     fn drop(&mut self) {
-        self.endpoint.subscribers.fetch_sub(1, Ordering::AcqRel);
+        let mut sinks = self
+            .endpoint
+            .sinks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = sinks.len();
+        sinks.retain(|(id, _)| *id != self.sub_id);
+        if sinks.len() < before {
+            self.endpoint.subscribers.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -404,8 +498,7 @@ impl AudioEngine {
                 rendered_peak: AtomicU32::new(0),
                 rendered_non_silent_blocks: AtomicU64::new(0),
                 monitor_tap_dropped_samples: AtomicU64::new(0),
-                send_peaks: Mutex::new(std::collections::HashMap::new()),
-                send_rms: Mutex::new(std::collections::HashMap::new()),
+                send_meters: Mutex::new(Arc::new(Vec::new())),
             }),
             last_error: Arc::new(Mutex::new(None)),
             graph_tx: Arc::new(Mutex::new(None)),
@@ -468,9 +561,26 @@ impl AudioEngine {
     /// （supervisor 在每个成功 session 后都会重发；首次 session 建好后即可拿到）。
     /// 引擎未运行（无 receiver）时返回 `None`。
     pub fn recv_network_handles(&self) -> Option<NetworkIoHandles> {
-        let mut slot = self.network_handles_rx.lock().expect("网络句柄锁未中毒");
+        let mut slot = self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         match slot.as_mut() {
             Some(rx) => rx.recv().ok(),
+            None => None,
+        }
+    }
+
+    /// 非阻塞轮询最近一次启动 session 的网络桥接句柄（若有）。
+    ///
+    /// 避免调用方在持有引擎互斥锁期间永久阻塞 `recv()` 导致全局死锁。
+    pub fn try_recv_network_handles(&self) -> Option<NetworkIoHandles> {
+        let mut slot = self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match slot.as_mut() {
+            Some(rx) => rx.try_recv().ok(),
             None => None,
         }
     }
@@ -538,7 +648,15 @@ impl AudioEngine {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
-        *self.graph_tx.lock().expect("路由通道锁未中毒") = None;
+        *self.graph_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .network_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .monitor_tap_handles_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self.state.store(STATE_STOPPED, Ordering::Release);
         Ok(())
     }
@@ -563,18 +681,27 @@ fn topology_changed(
     next: &loopmaster_audio_core::RouteGraph,
 ) -> bool {
     previous.sources.len() != next.sources.len()
+        || previous.buses.len() != next.buses.len()
         || previous.sinks.len() != next.sinks.len()
         || previous.sources.iter().zip(&next.sources).any(|(a, b)| {
             a.id != b.id
                 || a.kind != b.kind
                 || a.endpoint_id != b.endpoint_id
                 || a.process_id != b.process_id
+                || a.stream_name != b.stream_name
         })
         || previous
-            .sinks
+            .buses
             .iter()
-            .zip(&next.sinks)
-            .any(|(a, b)| a.id != b.id || a.endpoint_id != b.endpoint_id)
+            .zip(&next.buses)
+            .any(|(a, b)| a.id != b.id)
+        || previous.sinks.iter().zip(&next.sinks).any(|(a, b)| {
+            a.id != b.id
+                || a.kind != b.kind
+                || a.endpoint_id != b.endpoint_id
+                || a.stream_name != b.stream_name
+                || a.remote_addr != b.remote_addr
+        })
 }
 
 impl Drop for AudioEngine {
@@ -616,14 +743,15 @@ fn validate_config(config: &AudioEngineConfig) -> Result<(), AudioEngineError> {
     Ok(())
 }
 
-/// 路由图中是否存在需要按端点 active 检查的普通设备捕获/回环 source。
+/// 路由图中是否存在需要按端点 active 检查的普通物理设备 source 或 sink。
 fn endpoints_need_check(graph: &RouteGraphSnapshot) -> bool {
-    graph.graph().sources.iter().any(|source| {
+    let g = graph.graph();
+    g.sources.iter().any(|source| {
         matches!(
             source.kind,
             SourceKind::DeviceCapture | SourceKind::DeviceLoopback
         )
-    })
+    }) || g.sinks.iter().any(|sink| sink.kind == SinkKind::Device)
 }
 
 /// 重连前确认图中所有 DeviceCapture/DeviceLoopback source 的 endpoint 与所有
@@ -740,11 +868,12 @@ fn supervisor_worker(
     network_handles_tx: mpsc::Sender<NetworkIoHandles>,
     monitor_tap_handles_tx: mpsc::Sender<MonitorTapHandles>,
 ) {
-    for attempt in 0..=DEFAULT_RECONNECT_ATTEMPTS {
+    let mut consecutive_attempts: usize = 0;
+    loop {
         if engine_stop.load(Ordering::Acquire) {
             break;
         }
-        if attempt > 0 {
+        if consecutive_attempts > 0 {
             counters.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
             state.store(STATE_RECONNECTING, Ordering::Release);
             thread::sleep(RECONNECT_DELAY);
@@ -752,22 +881,27 @@ fn supervisor_worker(
                 break;
             }
         }
-        let graph = graph_config.lock().expect("路由快照锁未中毒").clone();
-        if attempt > 0 && endpoints_need_check(&graph) {
+        let graph = graph_config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if consecutive_attempts > 0 && endpoints_need_check(&graph) {
             match all_endpoints_active(&graph) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+                    if consecutive_attempts >= DEFAULT_RECONNECT_ATTEMPTS {
                         mark_reconnect_exhausted(&state, &engine_stop, &error);
                         break;
                     }
+                    consecutive_attempts += 1;
                     continue;
                 }
                 Err(e) if e.is_device_failure() => {
-                    if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+                    if consecutive_attempts >= DEFAULT_RECONNECT_ATTEMPTS {
                         mark_reconnect_exhausted(&state, &engine_stop, &error);
                         break;
                     }
+                    consecutive_attempts += 1;
                     continue;
                 }
                 Err(e) => {
@@ -869,16 +1003,27 @@ fn supervisor_worker(
             vban_source_producers,
             vban_sink_consumers,
         });
-        // 把监听抽头句柄发给 AudioEngine（供 Web 监听管线获取）。
-        let _ = monitor_tap_handles_tx.send(MonitorTapHandles {
-            taps: monitor_tap_handles,
-        });
-        // 给三个 worker 一个有界启动窗口；设备在打开阶段失效时，
-        // session_stop 会先置位，避免把尚未建立的会话报告为 Running。
+        // 给 worker 组一个有界启动窗口；与 fail()/fail_windows() 共享 error 临界区
+        // 再复核 session_stop，消除 TOCTOU 竞态（避免把已失败的 session 覆盖回 Running）。
         thread::sleep(Duration::from_millis(50));
-        if !session_stop.load(Ordering::Acquire) {
-            *error.lock().expect("状态锁未中毒") = None;
-            state.store(STATE_RUNNING, Ordering::Release);
+        let entered_running = {
+            let mut err_slot = error.lock().unwrap_or_else(|p| p.into_inner());
+            if !session_stop.load(Ordering::Acquire) && !engine_stop.load(Ordering::Acquire) {
+                *err_slot = None;
+                state.store(STATE_RUNNING, Ordering::Release);
+                // 会话稳定进入 Running：清零连续重连计数，避免长时运行累计耗尽额度。
+                consecutive_attempts = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if entered_running {
+            // 仅在状态已切换为 Running 后发布监听抽头句柄，避免 pump 线程在 50ms 启动窗口内
+            // 刚注册完抽头就被 `!running` 分支误清空。
+            let _ = monitor_tap_handles_tx.send(MonitorTapHandles {
+                taps: monitor_tap_handles,
+            });
         }
         while !engine_stop.load(Ordering::Acquire) && !session_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(10));
@@ -887,7 +1032,7 @@ fn supervisor_worker(
         for worker in workers {
             let _ = worker.join();
         }
-        *graph_tx_slot.lock().expect("路由通道锁未中毒") = None;
+        *graph_tx_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if engine_stop.load(Ordering::Acquire) {
             break;
         }
@@ -895,8 +1040,10 @@ fn supervisor_worker(
         if session_state != STATE_DEGRADED && session_state != STATE_RECONNECTING {
             break;
         }
-        if attempt == DEFAULT_RECONNECT_ATTEMPTS {
+        consecutive_attempts += 1;
+        if consecutive_attempts > DEFAULT_RECONNECT_ATTEMPTS {
             mark_reconnect_exhausted(&state, &engine_stop, &error);
+            break;
         }
     }
 }
@@ -1339,6 +1486,11 @@ fn mixer_worker(
     .map_err(|e| {
         fail(&state, &stop, &error, e.to_string());
     })?;
+    let mut meter_table = build_send_meter_table(&plan);
+    *counters
+        .send_meters
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&meter_table);
     let mut source_blocks = vec![vec![0.0f32; block_frames * INTERNAL_CHANNELS]; consumers.len()];
     let mut sink_blocks = vec![vec![0.0f32; block_frames * INTERNAL_CHANNELS]; producers.len()];
     let block_period = Duration::from_secs_f64(
@@ -1362,18 +1514,13 @@ fn mixer_worker(
                 INTERNAL_CHANNELS,
             ) {
                 Ok(next_plan) => {
-                    // plan 变更时清理已不存在的 send 峰值/RMS，避免旧路由数据残留。
-                    {
-                        let valid_ids: std::collections::HashSet<_> = next_plan
-                            .send_peaks()
-                            .iter()
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        let mut peaks = counters.send_peaks.lock().expect("峰值锁未中毒");
-                        peaks.retain(|id, _| valid_ids.contains(id));
-                        let mut rms = counters.send_rms.lock().expect("RMS 锁未中毒");
-                        rms.retain(|id, _| valid_ids.contains(id));
-                    }
+                    // plan 变更时整体替换原子电平表，天然清除已删除的 send 槽位。
+                    let next_meters = build_send_meter_table(&next_plan);
+                    *counters
+                        .send_meters
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next_meters);
+                    meter_table = next_meters;
                     plan = next_plan;
                     counters.graph_updates.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1442,19 +1589,17 @@ fn mixer_worker(
             fail(&state, &stop, &error, e.to_string());
             return Err(());
         }
-        // 收集每条 send 的逐通道（L/R）峰值与 RMS。
-        // 直接采用当前处理块的数值，由前端负责 peak-hold / decay 的平滑显示。
+        // 收集每条 send 的逐通道（L/R）峰值与 RMS：直接按预建槽位原子写入，零锁零分配。
+        for (slot, ((_, block_peaks), (_, block_rms))) in meter_table
+            .iter()
+            .zip(plan.send_peaks().iter().zip(plan.send_rms().iter()))
         {
-            let mut peaks = counters.send_peaks.lock().expect("峰值锁未中毒");
-            for (id, block_peaks) in plan.send_peaks() {
-                let entry = peaks.entry(id.clone()).or_insert([0.0f32; 2]);
-                entry.copy_from_slice(block_peaks);
-            }
-            let mut rms = counters.send_rms.lock().expect("RMS 锁未中毒");
-            for (id, block_rms) in plan.send_rms() {
-                let entry = rms.entry(id.clone()).or_insert([0.0f32; 2]);
-                entry.copy_from_slice(block_rms);
-            }
+            slot.peak_l
+                .store(block_peaks[0].to_bits(), Ordering::Relaxed);
+            slot.peak_r
+                .store(block_peaks[1].to_bits(), Ordering::Relaxed);
+            slot.rms_l.store(block_rms[0].to_bits(), Ordering::Relaxed);
+            slot.rms_r.store(block_rms[1].to_bits(), Ordering::Relaxed);
         }
 
         // 监听抽头：把各 bus 的混音结果多写一份到预分配丢旧 FIFO。
@@ -1623,6 +1768,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: format!("Source {index}"),
             })
             .collect::<Vec<_>>();
@@ -1639,6 +1785,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1695,6 +1842,7 @@ mod tests {
                 process_id: Some(1234),
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "process".into(),
             }],
             buses: vec![BusSpec {
@@ -1708,6 +1856,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1742,6 +1891,7 @@ mod tests {
                 process_id: None,
                 executable_path: None,
                 stream_name: None,
+                device_name: None,
                 display_name: "process".into(),
             }],
             buses: vec![BusSpec {
@@ -1755,6 +1905,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {
@@ -1794,6 +1945,7 @@ mod tests {
                 process_id: Some(1234),
                 executable_path: Some("C:/process-1.exe".into()),
                 stream_name: None,
+                device_name: None,
                 display_name: "process-1".into(),
             }],
             buses: vec![BusSpec {
@@ -1807,6 +1959,7 @@ mod tests {
                 kind: SinkKind::Device,
                 stream_name: None,
                 remote_addr: None,
+                device_name: None,
             }],
             sends: vec![
                 SendSpec::SourceToBus {

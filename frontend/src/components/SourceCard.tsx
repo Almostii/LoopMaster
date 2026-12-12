@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { formatDb, sendsForSource } from "../lib";
+import { DEVICE_STATUS_LABEL } from "../types";
 import type { DeviceBrief, RouteProfileSnapshot, SourceBrief } from "../types";
-import { LoopToggle, VuMeter } from "./ui";
+import PickerMenu, { type PickerGroup } from "./PickerMenu";
+import { ChannelMapEditor, LoopToggle, VuMeter } from "./ui";
 
 function stopProp(e: React.MouseEvent) {
   e.stopPropagation();
@@ -9,6 +11,7 @@ function stopProp(e: React.MouseEvent) {
 
 export default function SourceCard({
   source,
+  device,
   route,
   meterL,
   meterR,
@@ -16,14 +19,19 @@ export default function SourceCard({
   isOn,
   isSelected,
   silentHint,
+  rebindGroups,
   onSwitchToDevice,
+  onRebindDevice,
+  onOpenRebind,
   onToggle,
   onSetGain,
   onSetMuted,
+  onSetChannelMap,
   onRename,
   onSelect,
 }: {
   source: SourceBrief;
+  device?: DeviceBrief;
   route: RouteProfileSnapshot;
   meterL: number;
   meterR: number;
@@ -32,10 +40,15 @@ export default function SourceCard({
   isSelected: boolean;
   /** 非 null 时表示该进程回环无音频，给出建议改用同名设备捕获的候选列表 */
   silentHint?: DeviceBrief[] | null;
+  /** 硬件音源重绑候选设备分组 */
+  rebindGroups?: PickerGroup[];
   onSwitchToDevice?: (device: DeviceBrief) => void;
+  onRebindDevice?: (deviceId: string) => void;
+  onOpenRebind?: () => void;
   onToggle: (sourceId: string, on: boolean) => void;
   onSetGain: (sendId: string, gainDb: number) => void;
   onSetMuted: (sendId: string, muted: boolean) => void;
+  onSetChannelMap: (sendId: string, channelMap: [number, number][]) => void;
   onRename: (sourceId: string, name: string) => void;
   onSelect: () => void;
 }) {
@@ -43,6 +56,16 @@ export default function SourceCard({
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(source.display_name);
   const sends = sendsForSource(route, source.id);
+  const isHardwareSource =
+    source.kind === "device_capture" || source.kind === "device_loopback";
+  const expectedFlow = source.kind === "device_capture" ? "capture" : "render";
+  const isUnavailable =
+    isHardwareSource &&
+    (!device ||
+      device.flow !== expectedFlow ||
+      device.status !== "active" ||
+      device.compatibility === "unsupported");
+  const statusLabel = device ? DEVICE_STATUS_LABEL[device.status] : "不可用";
 
   function commitName() {
     const next = nameDraft.trim();
@@ -56,7 +79,7 @@ export default function SourceCard({
 
   return (
     <div
-      className={`node-card ${isOn ? "" : "is-disabled"} ${isSelected ? "is-selected" : ""}`}
+      className={`node-card ${isOn ? "" : "is-disabled"} ${isUnavailable ? "is-unavailable" : ""} ${isSelected ? "is-selected" : ""}`}
       onClick={(e) => {
         e.stopPropagation();
         onSelect();
@@ -114,6 +137,9 @@ export default function SourceCard({
                   {source.display_name}
                 </span>
               )}
+              {isHardwareSource && isUnavailable && (
+                <span className="node-subtext is-unavailable">状态：{statusLabel}</span>
+              )}
             </div>
           </div>
           <div onClick={stopProp}>
@@ -140,6 +166,25 @@ export default function SourceCard({
               onClick={stopProp}
             />
           </div>
+
+          {isUnavailable && rebindGroups && onRebindDevice && (
+            <div className="node-rebind-banner" onClick={stopProp}>
+              <div className="rebind-banner-title">
+                设备当前不可用（可能已拔出或重启后 ID 变更）
+              </div>
+              <PickerMenu
+                title="重新绑定音源设备"
+                trigger={
+                  <button type="button" className="rebind-btn">
+                    重新绑定设备…
+                  </button>
+                }
+                groups={rebindGroups}
+                onSelect={onRebindDevice}
+                onOpen={onOpenRebind}
+              />
+            </div>
+          )}
 
           {silentHint && silentHint.length > 0 && (
             <div className="node-switch-hint" onClick={stopProp}>
@@ -181,6 +226,22 @@ export default function SourceCard({
             <span>Options</span>
           </div>
           <div className={`node-options-content ${optionsOpen ? "show" : ""}`} onClick={stopProp}>
+            {isHardwareSource && rebindGroups && onRebindDevice && (
+              <div className="option-row option-rebind-row">
+                <span className="option-label">绑定设备</span>
+                <PickerMenu
+                  title="更换音源设备"
+                  trigger={
+                    <button type="button" className="rebind-inline-btn">
+                      更换设备…
+                    </button>
+                  }
+                  groups={rebindGroups}
+                  onSelect={onRebindDevice}
+                  onOpen={onOpenRebind}
+                />
+              </div>
+            )}
             {sends.length > 0 ? sends.map((send, index) => (
               <div className="send-options" key={send.id}>
                 <div className="send-options-title">连线 {index + 1}</div>
@@ -207,6 +268,10 @@ export default function SourceCard({
                     onChange={(e) => onSetMuted(send.id, e.target.checked)}
                   />
                 </div>
+                <ChannelMapEditor
+                  channelMap={send.channel_map}
+                  onChange={(next) => onSetChannelMap(send.id, next)}
+                />
               </div>
             )) : (
               <span className="option-hint">尚未连线，无法设置增益/静音</span>
