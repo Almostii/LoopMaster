@@ -28,8 +28,9 @@ use tauri_plugin_autostart::ManagerExt;
 
 use loopmaster_app_service::{
     rebind_graph_endpoints, AppConfig, AppSettings, ConfigError, DeviceCompatibility, DeviceFlow,
-    DeviceModel, DeviceRepository, DeviceStatus, EngineCommand, EngineService, ProcessRepository,
-    RebindReport, ReboundNodeKind, RouteEdit, RouteEditor, ServiceError, ServiceEvent, StateHub,
+    DeviceModel, DeviceRepository, DeviceStatus, EngineCommand, EngineService, PresetSummary,
+    ProcessRepository, RebindReport, ReboundNodeKind, RouteEdit, RouteEditor, ServiceError,
+    ServiceEvent, StateHub,
 };
 use loopmaster_audio_core::{
     EndpointId, RouteGraph, RouteGraphError, SendId, SendSpec, SinkId, SinkKind, SourceId,
@@ -704,9 +705,12 @@ fn save_config(state: tauri::State<'_, Arc<AppState>>) -> Result<(), ServiceErro
     persist_config(&state)
 }
 
-/// 把当前编辑器草稿 + 运行期设置 + 网络配置写入配置文件（原子写入）。
+/// 把当前编辑器草稿 + 全部预设 + 运行期设置 + 网络配置写入配置文件（原子写入）。
 pub(crate) fn persist_config(state: &AppState) -> Result<(), ServiceErrorBrief> {
     let mut config = AppConfig::new(state.route_snapshot());
+    let (presets, active_id) = state.presets_snapshot();
+    config.presets = presets;
+    config.active_preset_id = Some(active_id);
     let settings = state.settings().clone();
     config.ui_state.theme = settings.theme;
     config.ui_state.start_on_boot = settings.start_on_boot;
@@ -743,6 +747,8 @@ fn load_config(
         Err(ConfigError::NotFound(_)) => return Ok(false),
         Err(e) => return Err(config_error_brief(e)),
     };
+    config.ensure_presets();
+    state.load_presets_from_config(&config);
     let report = match DeviceRepository::new().and_then(|repo| repo.list_devices()) {
         Ok(devices) => rebind_graph_endpoints(&mut config.graph, &devices),
         Err(err) => {
@@ -756,6 +762,223 @@ fn load_config(
         emit_rebound_event(&app, &report);
     }
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 多场景预设命令
+// ---------------------------------------------------------------------------
+
+/// 预设切换/变更结果报告。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PresetSwitchReport {
+    pub active_preset_id: String,
+    pub active_preset_name: String,
+    pub presets: Vec<PresetSummary>,
+    pub engine_restarted: bool,
+    pub engine_stopped_reason: Option<String>,
+}
+
+fn current_engine_running(state: &AppState) -> bool {
+    state
+        .engine()
+        .as_ref()
+        .is_some_and(|engine| engine.status().state == AudioEngineState::Running)
+}
+
+fn build_preset_report(
+    state: &AppState,
+    engine_restarted: bool,
+    engine_stopped_reason: Option<String>,
+) -> PresetSwitchReport {
+    let presets = state.preset_summaries();
+    let active_preset_id = state.active_preset_id();
+    let active_preset_name = presets
+        .iter()
+        .find(|p| p.id == active_preset_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    PresetSwitchReport {
+        active_preset_id,
+        active_preset_name,
+        presets,
+        engine_restarted,
+        engine_stopped_reason,
+    }
+}
+
+/// 在调用方已持有 `route_operation()` 且编辑器已切到目标预设图后，执行重绑、落盘与引擎重载。
+fn finalize_activated_preset(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    was_running: bool,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    let mut graph = state.route_snapshot();
+    let devices_opt = match DeviceRepository::new().and_then(|repo| repo.list_devices()) {
+        Ok(devices) => {
+            let report = rebind_graph_endpoints(&mut graph, &devices);
+            if report.changed() {
+                state.replace_editor(RouteEditor::new(graph.clone()));
+                emit_rebound_event(app, &report);
+            }
+            Some(devices)
+        }
+        Err(err) => {
+            log_line(&format!("switch_preset: 设备枚举失败，跳过自动重绑: {err}"));
+            None
+        }
+    };
+    persist_config(state)?;
+
+    if !was_running {
+        return Ok(build_preset_report(state, false, None));
+    }
+
+    stop_network_bridge(state);
+    if let Some(old) = state.take_engine() {
+        let _ = old.command(EngineCommand::Stop);
+    }
+
+    if graph.sources.is_empty() || graph.sinks.is_empty() || graph.sends.is_empty() {
+        state.bump();
+        return Ok(build_preset_report(
+            state,
+            false,
+            Some("目标预设尚未配置完整路由".into()),
+        ));
+    }
+
+    if let Some(devices) = devices_opt.as_deref() {
+        if let Err(err) = validate_graph_endpoints_with_devices(&graph, devices) {
+            state.bump();
+            return Ok(build_preset_report(state, false, Some(err.message)));
+        }
+    }
+
+    if let Err(err) = ensure_engine(app, state).map_err(service_error_brief) {
+        state.bump();
+        return Ok(build_preset_report(state, false, Some(err.message)));
+    }
+    let start_res = {
+        let engine_slot = state.engine();
+        engine_slot
+            .as_ref()
+            .expect("引擎已创建")
+            .command(EngineCommand::Start)
+            .map_err(service_error_brief)
+    };
+    if let Err(err) = start_res {
+        state.bump();
+        return Ok(build_preset_report(state, false, Some(err.message)));
+    }
+
+    state.bump();
+    spawn_network_bridge(app.clone(), state.clone());
+    Ok(build_preset_report(state, true, None))
+}
+
+fn switch_preset_impl(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    preset_id: &str,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    let _operation = state.route_operation();
+    let was_running = current_engine_running(state);
+    state
+        .select_preset(preset_id)
+        .map_err(service_error_brief)?;
+    finalize_activated_preset(app, state, was_running)
+}
+
+#[tauri::command]
+fn list_presets(state: tauri::State<'_, Arc<AppState>>) -> Vec<PresetSummary> {
+    state.preset_summaries()
+}
+
+#[tauri::command]
+fn switch_preset(
+    preset_id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    switch_preset_impl(&app, state.inner(), &preset_id)
+}
+
+#[tauri::command]
+fn create_preset(
+    name: String,
+    from_current: bool,
+    activate: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    let _operation = state.route_operation();
+    let created = state
+        .create_preset(name, from_current)
+        .map_err(service_error_brief)?;
+    if activate {
+        let was_running = current_engine_running(&state);
+        state
+            .select_preset(&created.id)
+            .map_err(service_error_brief)?;
+        return finalize_activated_preset(&app, state.inner(), was_running);
+    }
+    persist_config(&state)?;
+    Ok(build_preset_report(&state, false, None))
+}
+
+#[tauri::command]
+fn duplicate_preset(
+    source_id: String,
+    name: Option<String>,
+    activate: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    let _operation = state.route_operation();
+    let created = state
+        .duplicate_preset(&source_id, name)
+        .map_err(service_error_brief)?;
+    if activate {
+        let was_running = current_engine_running(&state);
+        state
+            .select_preset(&created.id)
+            .map_err(service_error_brief)?;
+        return finalize_activated_preset(&app, state.inner(), was_running);
+    }
+    persist_config(&state)?;
+    Ok(build_preset_report(&state, false, None))
+}
+
+#[tauri::command]
+fn rename_preset(
+    preset_id: String,
+    name: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<PresetSummary>, ServiceErrorBrief> {
+    let _operation = state.route_operation();
+    state
+        .rename_preset(&preset_id, name)
+        .map_err(service_error_brief)?;
+    persist_config(&state)?;
+    Ok(state.preset_summaries())
+}
+
+#[tauri::command]
+fn delete_preset(
+    preset_id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<PresetSwitchReport, ServiceErrorBrief> {
+    let _operation = state.route_operation();
+    let was_running = current_engine_running(&state);
+    let switched_to = state
+        .delete_preset(&preset_id)
+        .map_err(service_error_brief)?;
+    if switched_to.is_some() {
+        return finalize_activated_preset(&app, state.inner(), was_running);
+    }
+    persist_config(&state)?;
+    Ok(build_preset_report(&state, false, None))
 }
 
 #[tauri::command]
@@ -896,6 +1119,17 @@ pub fn run() {
 
             let managed = app.state::<Arc<AppState>>().inner().clone();
             {
+                let hook_app = app.handle().clone();
+                let hook_state = managed.clone();
+                managed.set_preset_switch_hook(Arc::new(move |preset_id| {
+                    switch_preset_impl(&hook_app, &hook_state, preset_id)
+                        .map(|_| ())
+                        .map_err(|err| ServiceError::Rejected {
+                            reason: err.message,
+                        })
+                }));
+            }
+            {
                 let identity = ensure_node_identity(&managed);
                 let handle = app.handle().clone();
                 start_browser(handle.clone(), &managed);
@@ -984,6 +1218,12 @@ pub fn run() {
             process_icon_data_uri,
             save_config,
             load_config,
+            list_presets,
+            switch_preset,
+            create_preset,
+            duplicate_preset,
+            rename_preset,
+            delete_preset,
             get_settings,
             update_settings,
         ])
@@ -1351,6 +1591,26 @@ mod tests {
         assert!(loaded.network.network_enabled);
         assert_eq!(loaded.network.web_port, 8920);
         assert!(loaded.network.require_pairing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_config_preserves_multiple_presets_and_active_id() {
+        let dir =
+            std::env::temp_dir().join(format!("lm-persist-presets-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+
+        let state = AppState::new(config_path.clone());
+        let p2 = state.create_preset("直播推流".into(), false).unwrap();
+        state.select_preset(&p2.id).unwrap();
+        persist_config(&state).unwrap();
+
+        let loaded = AppConfig::load_from(&config_path).unwrap();
+        assert_eq!(loaded.presets.len(), 2);
+        assert_eq!(loaded.active_preset_id.as_deref(), Some(p2.id.as_str()));
+        assert!(loaded.presets.iter().any(|p| p.name == "直播推流"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

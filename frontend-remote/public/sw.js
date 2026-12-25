@@ -2,7 +2,7 @@
 // 缓存同源静态资源，实现 PWA「添加到主屏幕」离线壳（凭证与状态快照绝不缓存）。
 // 网络请求仍走网络（WS 不受 SW 影响），缓存仅兜底静态资源。
 
-const CACHE_NAME = "loopmaster-remote-v8";
+const CACHE_NAME = "loopmaster-remote-v9";
 const CACHE_ASSETS = [
   "/",
   "/index.html",

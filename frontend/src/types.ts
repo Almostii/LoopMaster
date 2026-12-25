@@ -77,6 +77,27 @@ export interface RouteProfileSnapshot {
   sends: SendBrief[];
 }
 
+/** 场景预设摘要（桌面端与管理页展示）。 */
+export interface PresetSummary {
+  id: string;
+  name: string;
+  active: boolean;
+  source_count: number;
+  channel_count: number;
+  external_count: number;
+  send_count: number;
+  updated_at_unix: number;
+}
+
+/** 预设切换/变更结果。 */
+export interface PresetSwitchReport {
+  active_preset_id: string;
+  active_preset_name: string;
+  presets: PresetSummary[];
+  engine_restarted: boolean;
+  engine_stopped_reason: string | null;
+}
+
 export interface EngineStateBrief {
   state: string;
   running: boolean;

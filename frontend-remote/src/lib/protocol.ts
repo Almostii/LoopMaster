@@ -32,6 +32,11 @@ export interface Send {
   channel_map: Array<[number, number]>;
 }
 
+export interface PresetBrief {
+  id: string;
+  name: string;
+}
+
 /** `initial_state` 全量快照。 */
 export interface RemoteState {
   state_revision: number;
@@ -43,6 +48,10 @@ export interface RemoteState {
   sends: Send[];
   /** 6.3：当前可监听的输出通道 id 列表（引擎运行时非空）。 */
   monitor_available?: string[];
+  /** 当前激活的场景预设 ID。 */
+  active_preset_id?: string;
+  /** 可切换的场景预设列表。 */
+  presets?: PresetBrief[];
 }
 
 /** 6.3 监听连接状态机（任务书 S3-2 六态）。 */

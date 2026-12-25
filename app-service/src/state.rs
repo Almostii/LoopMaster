@@ -14,19 +14,133 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loopmaster_audio_core::RouteGraph;
+use loopmaster_audio_core::{BusId, BusSpec, RouteGraph};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use loopmaster_audio_windows::{AudioEngineState, MonitorTapEndpoint};
 
 use crate::command::EngineCommand;
-use crate::config::{AppConfig, ConfigError};
+use crate::config::{
+    now_unix_secs, AppConfig, ConfigError, RoutePreset, DEFAULT_PRESET_ID, DEFAULT_PRESET_NAME,
+};
 use crate::engine::EngineService;
 use crate::error::ServiceError;
 use crate::network::{NetworkBridge, NetworkDiscovery};
 use crate::route::{RouteEdit, RouteEditor};
 use crate::web_server::{auth::AuthState, WebServerHandle};
+
+/// 预设名称最大字符数。
+const MAX_PRESET_NAME_CHARS: usize = 48;
+
+/// 预设 ID 递增序号（避免同一秒创建多个预设撞 ID）。
+static PRESET_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 供前端 / 远程端展示的轻量预设摘要 DTO。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresetSummary {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub source_count: usize,
+    pub channel_count: usize,
+    pub external_count: usize,
+    pub send_count: usize,
+    pub updated_at_unix: u64,
+}
+
+/// 供远程 `/ws` 触发桌面完整预设切换（含设备重绑与引擎重载）的回调钩子。
+pub type PresetSwitchHook = Arc<dyn Fn(&str) -> Result<(), ServiceError> + Send + Sync>;
+
+struct PresetStore {
+    presets: Vec<RoutePreset>,
+    active_id: String,
+}
+
+impl PresetStore {
+    fn from_config_path(config_path: &Path) -> Self {
+        if let Ok(mut config) = AppConfig::load_from(config_path) {
+            config.ensure_presets();
+            let active_id = config
+                .active_preset_id
+                .unwrap_or_else(|| DEFAULT_PRESET_ID.into());
+            return Self {
+                presets: config.presets,
+                active_id,
+            };
+        }
+        Self {
+            presets: vec![RoutePreset {
+                id: DEFAULT_PRESET_ID.into(),
+                name: DEFAULT_PRESET_NAME.into(),
+                graph: RouteGraph::default(),
+                updated_at_unix: now_unix_secs(),
+            }],
+            active_id: DEFAULT_PRESET_ID.into(),
+        }
+    }
+
+    fn ensure_valid_active(&mut self) {
+        if self.presets.is_empty() {
+            self.presets.push(RoutePreset {
+                id: DEFAULT_PRESET_ID.into(),
+                name: DEFAULT_PRESET_NAME.into(),
+                graph: RouteGraph::default(),
+                updated_at_unix: now_unix_secs(),
+            });
+            self.active_id = DEFAULT_PRESET_ID.into();
+            return;
+        }
+        if !self.presets.iter().any(|p| p.id == self.active_id) {
+            self.active_id = self.presets[0].id.clone();
+        }
+    }
+}
+
+fn validate_preset_name(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServiceError::Rejected {
+            reason: "预设名称不能为空".into(),
+        });
+    }
+    if trimmed.chars().count() > MAX_PRESET_NAME_CHARS {
+        return Err(ServiceError::Rejected {
+            reason: format!("预设名称不能超过 {MAX_PRESET_NAME_CHARS} 个字符"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn fresh_preset_id() -> String {
+    let seq = PRESET_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("preset-{}-{seq}", now_unix_secs())
+}
+
+fn starter_blank_graph() -> RouteGraph {
+    RouteGraph {
+        sources: Vec::new(),
+        buses: vec![BusSpec {
+            id: BusId("ch-1".into()),
+            display_name: "输出通道 1".into(),
+        }],
+        sinks: Vec::new(),
+        sends: Vec::new(),
+    }
+}
+
+fn preset_summary(preset: &RoutePreset, active_id: &str) -> PresetSummary {
+    PresetSummary {
+        id: preset.id.clone(),
+        name: preset.name.clone(),
+        active: preset.id == active_id,
+        source_count: preset.graph.sources.len(),
+        channel_count: preset.graph.buses.len(),
+        external_count: preset.graph.sinks.len(),
+        send_count: preset.graph.sends.len(),
+        updated_at_unix: preset.updated_at_unix,
+    }
+}
 
 /// 应用设置 DTO（前端设置页持久化的内容）。
 ///
@@ -158,9 +272,13 @@ fn is_rfc1918(v4: &std::net::Ipv4Addr) -> bool {
 /// - 组合操作（锁内改字段后再做后续动作）先 drop 守卫再调用 [`StateHub::bump`]。
 pub struct StateHub {
     config_path: PathBuf,
-    /// 拓扑操作互斥（串行化 start_engine / apply_route_edit 等多步流程）。
+    /// 拓扑操作互斥（串行化 start_engine / apply_route_edit / switch_preset 等多步流程）。
     route_operation: Mutex<()>,
     editor: Mutex<RouteEditor>,
+    /// 多场景预设权威存储（锁顺序：不与 `editor` 嵌套持有）。
+    presets: Mutex<PresetStore>,
+    /// 远程 `/ws` 触发桌面壳完整预设切换（重绑 + 持久化 + 引擎重载）的回调。
+    preset_switch_hook: Mutex<Option<PresetSwitchHook>>,
     engine: Mutex<Option<EngineService>>,
     settings: Mutex<AppSettings>,
     /// 本机网络身份缓存（首次启动时生成 node_id 并持久化）。
@@ -193,10 +311,13 @@ impl StateHub {
         let require_pairing = AppConfig::load_from(&config_path)
             .map(|config| config.network.require_pairing)
             .unwrap_or(false);
+        let presets = PresetStore::from_config_path(&config_path);
         Self {
             config_path: config_path.clone(),
             route_operation: Mutex::new(()),
             editor: Mutex::new(RouteEditor::new(RouteGraph::default())),
+            presets: Mutex::new(presets),
+            preset_switch_hook: Mutex::new(None),
             engine: Mutex::new(None),
             settings: Mutex::new(AppSettings::default()),
             identity: Mutex::new(NodeIdentityBrief::empty()),
@@ -331,10 +452,242 @@ impl StateHub {
         Ok(())
     }
 
-    /// 整体替换路由编辑器（`load_config`、重建编辑图后调用）。
+    /// 整体替换路由编辑器（`load_config`、重建编辑图后调用），同步更新当前激活预设的图。
     pub fn replace_editor(&self, editor: RouteEditor) {
+        let snapshot = editor.draft().clone();
         *self.editor() = editor;
+        let mut store = self.presets.lock().expect("预设锁未中毒");
+        store.ensure_valid_active();
+        let active_id = store.active_id.clone();
+        if let Some(active) = store.presets.iter_mut().find(|p| p.id == active_id) {
+            active.graph = snapshot;
+            active.updated_at_unix = now_unix_secs();
+        }
+        drop(store);
         self.bump();
+    }
+
+    // ------------------------------------------------------------------
+    // 多场景预设管理（权威状态）
+    // ------------------------------------------------------------------
+
+    /// 读取全部预设快照与当前激活预设 ID（先用当前编辑器草稿回写激活预设，保证落盘一致）。
+    pub fn presets_snapshot(&self) -> (Vec<RoutePreset>, String) {
+        let current = self.route_snapshot();
+        let mut store = self.presets.lock().expect("预设锁未中毒");
+        store.ensure_valid_active();
+        let active_id = store.active_id.clone();
+        if let Some(active) = store.presets.iter_mut().find(|p| p.id == active_id) {
+            active.graph = current;
+        }
+        (store.presets.clone(), active_id)
+    }
+
+    /// 供前端展示的预设摘要列表。
+    pub fn preset_summaries(&self) -> Vec<PresetSummary> {
+        let (presets, active_id) = self.presets_snapshot();
+        presets
+            .iter()
+            .map(|p| preset_summary(p, &active_id))
+            .collect()
+    }
+
+    /// 当前激活预设 ID。
+    pub fn active_preset_id(&self) -> String {
+        let mut store = self.presets.lock().expect("预设锁未中毒");
+        store.ensure_valid_active();
+        store.active_id.clone()
+    }
+
+    /// 按 ID 读取预设路由图副本。
+    pub fn preset_graph(&self, id: &str) -> Result<RouteGraph, ServiceError> {
+        let (presets, _) = self.presets_snapshot();
+        presets
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.graph)
+            .ok_or_else(|| ServiceError::Rejected {
+                reason: format!("预设不存在: {id}"),
+            })
+    }
+
+    /// 从已加载并执行过 `ensure_presets()` 的配置刷新预设存储（不修改当前编辑器）。
+    pub fn load_presets_from_config(&self, config: &AppConfig) {
+        let mut cloned = config.clone();
+        cloned.ensure_presets();
+        let active_id = cloned
+            .active_preset_id
+            .unwrap_or_else(|| DEFAULT_PRESET_ID.into());
+        let mut store = self.presets.lock().expect("预设锁未中毒");
+        store.presets = cloned.presets;
+        store.active_id = active_id;
+        store.ensure_valid_active();
+    }
+
+    /// 切换激活预设：先保存旧激活预设草稿，再将编辑器切换到目标预设路由图。
+    pub fn select_preset(&self, id: &str) -> Result<RoutePreset, ServiceError> {
+        let current = self.route_snapshot();
+        let target = {
+            let mut store = self.presets.lock().expect("预设锁未中毒");
+            store.ensure_valid_active();
+            let old_active_id = store.active_id.clone();
+            if !store.presets.iter().any(|p| p.id == id) {
+                return Err(ServiceError::Rejected {
+                    reason: format!("预设不存在: {id}"),
+                });
+            }
+            if let Some(old_active) = store.presets.iter_mut().find(|p| p.id == old_active_id) {
+                old_active.graph = current;
+                old_active.updated_at_unix = now_unix_secs();
+            }
+            store.active_id = id.to_owned();
+            store
+                .presets
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+                .expect("已确认预设存在")
+        };
+        *self.editor() = RouteEditor::new(target.graph.clone());
+        self.bump();
+        Ok(target)
+    }
+
+    /// 创建新预设（`from_current=true` 复制当前路由，否则创建带 1 条输出通道的空白预设）。
+    pub fn create_preset(
+        &self,
+        name: String,
+        from_current: bool,
+    ) -> Result<RoutePreset, ServiceError> {
+        let valid_name = validate_preset_name(&name)?;
+        let graph = if from_current {
+            self.route_snapshot()
+        } else {
+            starter_blank_graph()
+        };
+        let preset = RoutePreset {
+            id: fresh_preset_id(),
+            name: valid_name,
+            graph,
+            updated_at_unix: now_unix_secs(),
+        };
+        let mut store = self.presets.lock().expect("预设锁未中毒");
+        store.presets.push(preset.clone());
+        store.ensure_valid_active();
+        drop(store);
+        self.bump();
+        Ok(preset)
+    }
+
+    /// 复制指定预设为新预设。
+    pub fn duplicate_preset(
+        &self,
+        source_id: &str,
+        name: Option<String>,
+    ) -> Result<RoutePreset, ServiceError> {
+        let current = self.route_snapshot();
+        let created = {
+            let mut store = self.presets.lock().expect("预设锁未中毒");
+            store.ensure_valid_active();
+            let active_id = store.active_id.clone();
+            if let Some(active) = store.presets.iter_mut().find(|p| p.id == active_id) {
+                active.graph = current;
+            }
+            let source = store
+                .presets
+                .iter()
+                .find(|p| p.id == source_id)
+                .cloned()
+                .ok_or_else(|| ServiceError::Rejected {
+                    reason: format!("预设不存在: {source_id}"),
+                })?;
+            let final_name = match name {
+                Some(raw) => validate_preset_name(&raw)?,
+                None => {
+                    let suffix = " 副本";
+                    let max_prefix = MAX_PRESET_NAME_CHARS - suffix.chars().count();
+                    let prefix: String = source.name.chars().take(max_prefix).collect();
+                    format!("{prefix}{suffix}")
+                }
+            };
+            let preset = RoutePreset {
+                id: fresh_preset_id(),
+                name: final_name,
+                graph: source.graph,
+                updated_at_unix: now_unix_secs(),
+            };
+            store.presets.push(preset.clone());
+            preset
+        };
+        self.bump();
+        Ok(created)
+    }
+
+    /// 重命名预设。
+    pub fn rename_preset(&self, id: &str, name: String) -> Result<RoutePreset, ServiceError> {
+        let valid_name = validate_preset_name(&name)?;
+        let updated = {
+            let mut store = self.presets.lock().expect("预设锁未中毒");
+            let preset = store
+                .presets
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| ServiceError::Rejected {
+                    reason: format!("预设不存在: {id}"),
+                })?;
+            preset.name = valid_name;
+            preset.updated_at_unix = now_unix_secs();
+            preset.clone()
+        };
+        self.bump();
+        Ok(updated)
+    }
+
+    /// 删除预设；至少保留 1 个。若删除的是当前激活预设，自动切换到首项并替换编辑器，返回 `Some(new_active_preset)`。
+    pub fn delete_preset(&self, id: &str) -> Result<Option<RoutePreset>, ServiceError> {
+        let switched_target = {
+            let mut store = self.presets.lock().expect("预设锁未中毒");
+            if store.presets.len() <= 1 {
+                return Err(ServiceError::Rejected {
+                    reason: "至少需要保留一个预设".into(),
+                });
+            }
+            let Some(pos) = store.presets.iter().position(|p| p.id == id) else {
+                return Err(ServiceError::Rejected {
+                    reason: format!("预设不存在: {id}"),
+                });
+            };
+            let was_active = store.active_id == id;
+            store.presets.remove(pos);
+            if was_active {
+                let target = store.presets[0].clone();
+                store.active_id = target.id.clone();
+                Some(target)
+            } else {
+                None
+            }
+        };
+        if let Some(ref target) = switched_target {
+            *self.editor() = RouteEditor::new(target.graph.clone());
+        }
+        self.bump();
+        Ok(switched_target)
+    }
+
+    /// 注册远程 `/ws` `switch_preset` 回调钩子（由桌面壳在 `setup()` 中绑定）。
+    pub fn set_preset_switch_hook(&self, hook: PresetSwitchHook) {
+        *self
+            .preset_switch_hook
+            .lock()
+            .expect("预设切换钩子锁未中毒") = Some(hook);
+    }
+
+    /// 读取当前已注册的预设切换钩子。
+    pub fn preset_switch_hook(&self) -> Option<PresetSwitchHook> {
+        self.preset_switch_hook
+            .lock()
+            .expect("预设切换钩子锁未中毒")
+            .clone()
     }
 
     /// 插入新创建的引擎服务（惰性创建首次成功时调用）。
@@ -538,5 +891,51 @@ mod tests {
         for address in local_ipv4_addresses() {
             address.parse::<std::net::Ipv4Addr>().unwrap();
         }
+    }
+
+    #[test]
+    fn preset_crud_sync_and_last_delete_guard() {
+        let hub = StateHub::new(temp_config_path("presets-crud"));
+        let initial = hub.preset_summaries();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].active);
+        let default_id = initial[0].id.clone();
+
+        // 最后一个预设禁止删除
+        assert!(hub.delete_preset(&default_id).is_err());
+
+        // 新建空白预设（含 1 个默认输出通道）
+        let blank = hub.create_preset("  会议办公  ".into(), false).unwrap();
+        assert_eq!(blank.name, "会议办公");
+        assert_eq!(blank.graph.buses.len(), 1);
+
+        // 重命名并复制
+        let renamed = hub.rename_preset(&blank.id, "直播推流".into()).unwrap();
+        assert_eq!(renamed.name, "直播推流");
+        assert!(hub.rename_preset(&blank.id, "   ".into()).is_err());
+        let dup = hub.duplicate_preset(&blank.id, None).unwrap();
+        assert_eq!(dup.name, "直播推流 副本");
+
+        // 切换预设并编辑，确认激活预设自动同步当前路由图
+        hub.select_preset(&blank.id).unwrap();
+        assert_eq!(hub.active_preset_id(), blank.id);
+        hub.apply_route_edit(RouteEdit::AddBus(BusSpec {
+            id: BusId("ch-2".into()),
+            display_name: "输出通道 2".into(),
+        }))
+        .unwrap();
+        assert_eq!(hub.preset_graph(&blank.id).unwrap().buses.len(), 2);
+        assert_eq!(hub.preset_graph(&default_id).unwrap().buses.len(), 0);
+
+        // 删除激活预设自动回退到剩余首项，且不把已删预设的路由覆盖到新激活预设
+        let next = hub.delete_preset(&blank.id).unwrap();
+        assert_eq!(
+            next.as_ref().map(|p| p.id.as_str()),
+            Some(default_id.as_str())
+        );
+        assert_eq!(hub.active_preset_id(), default_id);
+        assert_eq!(hub.route_snapshot().buses.len(), 0);
+        assert_eq!(hub.preset_graph(&default_id).unwrap().buses.len(), 0);
+        assert_eq!(hub.preset_summaries().len(), 2);
     }
 }

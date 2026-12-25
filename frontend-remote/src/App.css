@@ -430,6 +430,82 @@ input:focus-visible,
   flex: none;
 }
 
+/* 顶部场景预设切换胶囊（超过 1 个预设时展示） */
+.preset-select-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  max-width: 156px;
+  padding: 0 10px;
+  border: 1px solid var(--glass-border-subtle);
+  border-radius: 999px;
+  background: var(--glass-pill);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.preset-select-pill:hover:not(.is-disabled) {
+  background: var(--glass-pill-hover);
+}
+
+.preset-select-pill.is-disabled {
+  opacity: 0.55;
+}
+
+.preset-select-pill:has(.preset-native-select:focus-visible) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.preset-select-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.preset-select-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-native-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.preset-native-select:disabled {
+  cursor: not-allowed;
+}
+
+.desktop-preset-pill {
+  display: none;
+}
+
+.mobile-preset-pill {
+  width: 100%;
+  max-width: none;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.mobile-preset-pill .preset-select-label {
+  flex: 1;
+}
+
 .conn-status {
   display: inline-flex;
   align-items: center;
@@ -1416,6 +1492,10 @@ input:focus-visible,
 
   .mobile-tabs-bar {
     display: none;
+  }
+
+  .desktop-preset-pill {
+    display: inline-flex;
   }
 
   .console-stage {

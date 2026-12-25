@@ -9,6 +9,8 @@ import type {
   NodeIdentityBrief,
   NodeRemovedEvent,
   NodeResolvedEvent,
+  PresetSummary,
+  PresetSwitchReport,
   ProcessBrief,
   ReboundDeviceItem,
   RouteProfileSnapshot,
@@ -477,6 +479,61 @@ export function onStateRevisionChanged(
   return listen<{ revision: number }>("state-revision-changed", (e) =>
     handler(e.payload.revision),
   );
+}
+
+/** 读取全部场景预设摘要。 */
+export function listPresets(): Promise<PresetSummary[]> {
+  if (!isTauriRuntime) return Promise.resolve([]);
+  return invoke<PresetSummary[]>("list_presets");
+}
+
+/** 切换当前激活的场景预设（运行中会自动尝试安全重载引擎）。 */
+export function switchPreset(presetId: string): Promise<PresetSwitchReport> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<PresetSwitchReport>("switch_preset", { presetId });
+}
+
+/** 创建新场景预设（复制当前路由或新建空白预设）。 */
+export function createPreset(
+  name: string,
+  fromCurrent: boolean,
+  activate: boolean,
+): Promise<PresetSwitchReport> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<PresetSwitchReport>("create_preset", {
+    name,
+    fromCurrent,
+    activate,
+  });
+}
+
+/** 复制指定预设为新预设。 */
+export function duplicatePreset(
+  sourceId: string,
+  name: string | null,
+  activate: boolean,
+): Promise<PresetSwitchReport> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<PresetSwitchReport>("duplicate_preset", {
+    sourceId,
+    name,
+    activate,
+  });
+}
+
+/** 重命名场景预设。 */
+export function renamePreset(
+  presetId: string,
+  name: string,
+): Promise<PresetSummary[]> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<PresetSummary[]>("rename_preset", { presetId, name });
+}
+
+/** 删除场景预设（至少保留 1 个）。 */
+export function deletePreset(presetId: string): Promise<PresetSwitchReport> {
+  if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
+  return invoke<PresetSwitchReport>("delete_preset", { presetId });
 }
 
 /** 硬件音频端点自动重绑事件：驱动重启后重建 GUID 时，已按安全唯一匹配更新为新 endpoint。 */

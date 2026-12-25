@@ -64,6 +64,7 @@ export interface RemoteConsole {
   reconnect: () => void;
   setSendGain: (sendId: string, gainDb: number) => void;
   setSendMuted: (sendId: string, muted: boolean) => void;
+  switchPreset: (presetId: string) => void;
   /** 6.3 网页端无线监听。 */
   monitor: MonitorApi;
 }
@@ -77,6 +78,7 @@ interface PendingRequest {
 interface DemoActions {
   setSendGain: (sendId: string, gainDb: number) => void;
   setSendMuted: (sendId: string, muted: boolean) => void;
+  switchPreset: (presetId: string) => void;
   startMonitor: (busId?: string) => Promise<void>;
   stopMonitor: () => Promise<void>;
   resumeMonitor: () => Promise<void>;
@@ -815,6 +817,16 @@ export function useRemoteConsole(): RemoteConsole {
     },
     [sendFire],
   );
+  const switchPreset = useCallback(
+    (presetId: string) => {
+      if (demoActionsRef.current) {
+        demoActionsRef.current.switchPreset(presetId);
+        return;
+      }
+      sendFire("switch_preset", { preset_id: presetId });
+    },
+    [sendFire],
+  );
 
   const startMonitor = useCallback(
     async (busId?: string) => {
@@ -871,6 +883,7 @@ export function useRemoteConsole(): RemoteConsole {
     reconnect,
     setSendGain,
     setSendMuted,
+    switchPreset,
     monitor: {
       status: monitorStatus,
       availableBuses,

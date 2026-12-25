@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import {
+  ChevronDownIcon,
   MoonIcon,
   RefreshIcon,
   SinkKindIcon,
@@ -15,7 +16,7 @@ import {
 import { MonitorDock } from "./components/MonitorDock";
 import { CoverScreen, PairingPanel, type Theme } from "./components/PairingAndCover";
 import { VolumeBar } from "./components/VolumeBar";
-import type { OutputChannel, RemoteState, Send, Source } from "./lib/protocol";
+import type { OutputChannel, PresetBrief, RemoteState, Send, Source } from "./lib/protocol";
 import { useRemoteConsole, type ConnectionStatus } from "./lib/useRemoteConsole";
 
 type ViewMode = "all" | "sources" | "channels";
@@ -295,8 +296,48 @@ function OutputChannelStrip({
   );
 }
 
+function PresetSwitcher({
+  presets,
+  activeId,
+  disabled,
+  onSelect,
+  className = "",
+}: {
+  presets: PresetBrief[];
+  activeId?: string;
+  disabled: boolean;
+  onSelect: (presetId: string) => void;
+  className?: string;
+}) {
+  if (presets.length <= 1) return null;
+  const current = presets.find((p) => p.id === activeId) ?? presets[0];
+  return (
+    <div
+      className={`preset-select-pill ${disabled ? "is-disabled" : ""} ${className}`.trim()}
+      title={`当前预设：${current.name}`}
+    >
+      <span className="preset-select-dot" aria-hidden="true" />
+      <span className="preset-select-label">{current.name}</span>
+      <ChevronDownIcon className="select-chevron" />
+      <select
+        className="preset-native-select"
+        aria-label="切换场景预设"
+        disabled={disabled}
+        value={current.id}
+        onChange={(e) => onSelect(e.target.value)}
+      >
+        {presets.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
 function ConsoleApp({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => void }) {
-  const { state, status, revoked, reconnect, setSendGain, setSendMuted, monitor } =
+  const { state, status, revoked, reconnect, setSendGain, setSendMuted, switchPreset, monitor } =
     useRemoteConsole();
   const isWide = useIsWideViewport();
   const [view, setView] = useState<ViewMode>(() =>
@@ -389,6 +430,15 @@ function ConsoleApp({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => v
         </nav>
 
         <div className="console-header-right">
+          {state.presets && state.presets.length > 1 && (
+            <PresetSwitcher
+              className="desktop-preset-pill"
+              presets={state.presets}
+              activeId={state.active_preset_id}
+              disabled={offline}
+              onSelect={switchPreset}
+            />
+          )}
           <div
             className={`conn-status ${statusClass}`}
             title={`rev ${state.state_revision} · ${state.sample_rate} Hz`}
@@ -410,6 +460,15 @@ function ConsoleApp({ theme, toggleTheme }: { theme: Theme; toggleTheme: () => v
       </header>
 
       <nav className="mobile-tabs-bar" aria-label="控制台分区">
+        {state.presets && state.presets.length > 1 && (
+          <PresetSwitcher
+            className="mobile-preset-pill"
+            presets={state.presets}
+            activeId={state.active_preset_id}
+            disabled={offline}
+            onSelect={switchPreset}
+          />
+        )}
         <div className="segmented segmented-full">
           <button
             type="button"

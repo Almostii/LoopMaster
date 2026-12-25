@@ -15,6 +15,11 @@ function createDemoState(engineStatus: "running" | "stopped"): RemoteState {
     engine_status: engineStatus,
     sample_rate: 48000,
     monitor_available: engineStatus === "running" ? ["bus-main"] : [],
+    active_preset_id: "preset-default",
+    presets: [
+      { id: "preset-default", name: "日常默认" },
+      { id: "preset-game", name: "游戏开黑" },
+    ],
     sources: [
       {
         id: "src-cloudmusic",
@@ -182,6 +187,7 @@ export interface DemoCallbacks {
 export interface DemoController {
   setSendGain: (sendId: string, gainDb: number) => void;
   setSendMuted: (sendId: string, muted: boolean) => void;
+  switchPreset: (presetId: string) => void;
   startMonitor: (busId?: string) => Promise<void>;
   stopMonitor: () => Promise<void>;
   resumeMonitor: () => Promise<void>;
@@ -293,6 +299,18 @@ export function startDevMock(mode: DemoMode, cb: DemoCallbacks): DemoController 
           ...prev,
           state_revision: prev.state_revision + 1,
           sends: prev.sends.map((s) => (s.send_id === sendId ? { ...s, muted } : s)),
+        };
+        currentState = next;
+        return next;
+      });
+    },
+    switchPreset: (presetId) => {
+      cb.setState((prev) => {
+        if (!prev) return prev;
+        const next: RemoteState = {
+          ...prev,
+          state_revision: prev.state_revision + 1,
+          active_preset_id: presetId,
         };
         currentState = next;
         return next;
