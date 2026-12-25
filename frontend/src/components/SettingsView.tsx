@@ -157,14 +157,24 @@ export default function SettingsView({
             <div className="setting-desc">切换应用配色方案</div>
           </div>
           <div className="setting-control">
-            <select
-              className="setting-select"
-              value={settings.theme}
-              onChange={(e) => onChange({ theme: e.target.value })}
-            >
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
+            <div className="theme-segmented" role="group" aria-label="外观主题">
+              <button
+                type="button"
+                className={settings.theme !== "dark" ? "is-active" : ""}
+                aria-pressed={settings.theme !== "dark"}
+                onClick={() => onChange({ theme: "light" })}
+              >
+                浅色
+              </button>
+              <button
+                type="button"
+                className={settings.theme === "dark" ? "is-active" : ""}
+                aria-pressed={settings.theme === "dark"}
+                onClick={() => onChange({ theme: "dark" })}
+              >
+                深色
+              </button>
+            </div>
           </div>
         </div>
 

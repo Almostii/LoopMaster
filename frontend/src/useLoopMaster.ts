@@ -212,9 +212,10 @@ export function useLoopMaster() {
         if (busyRef.current) return false;
         busyRef.current = true;
       }
-      let succeeded = false;
+      let editApplied = false;
       try {
         await applyRouteEdit(req);
+        editApplied = true;
         if (isSend) {
           // send 级热更新：草稿与运行中引擎已同步，无需重启。
           showNotice(okMessage);
@@ -229,13 +230,12 @@ export function useLoopMaster() {
             showNotice(okMessage);
           }
         }
-        succeeded = true;
       } catch (e) {
         showNotice(formatError(e), "error");
       } finally {
         if (!isSend) busyRef.current = false;
-        // 只有编辑和运行态同步都成功后才持久化；send 热更新走防抖写盘避免并发竞态。
-        if (succeeded) {
+        // 路由编辑成功后即持久化（即便后续自动重启因拓扑尚不完整而失败，也不丢已连接的半段连线）。
+        if (editApplied) {
           if (isSend) scheduleSaveConfig();
           else await flushSaveConfig();
         }
@@ -244,7 +244,7 @@ export function useLoopMaster() {
           await refreshEngineState();
         }
       }
-      return succeeded;
+      return editApplied;
     },
     [showNotice, refreshRoute, refreshEngineState, scheduleSaveConfig, flushSaveConfig],
   );

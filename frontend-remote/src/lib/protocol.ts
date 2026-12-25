@@ -118,18 +118,21 @@ export function controlMessage(seq: number, action: string, data: unknown): stri
   return JSON.stringify({ seq, action, data });
 }
 
+export const MIN_GAIN_DB = -60;
+export const MAX_GAIN_DB = 12;
+
 /**
- * 推子位置（0..1）→ 分贝（冻结文档 §1.3 / 方案 3 §3.1）：
- * P∈[0,0.75] → −60+80P；P∈(0.75,1] → 24(P−0.75)。
+ * 推子位置（0..1）→ 分贝（与引擎 `audio-core` 及桌面端 `-60..+12 dB` 权威范围对齐）：
+ * P∈[0,0.75] → −60+80P；P∈(0.75,1] → 48(P−0.75)。
  */
 export function faderPosToDb(pos: number): number {
   const p = Math.min(1, Math.max(0, pos));
-  return p <= 0.75 ? -60 + 80 * p : 24 * (p - 0.75);
+  return p <= 0.75 ? -60 + 80 * p : 48 * (p - 0.75);
 }
 
-/** 分贝 → 推子位置（faderPosToDb 的逆函数，服务端钳制 −60..+6）。 */
+/** 分贝 → 推子位置（faderPosToDb 的逆函数，与引擎/桌面端钳制 −60..+12 dB）。 */
 export function dbToFaderPos(db: number): number {
-  const clamped = Math.min(6, Math.max(-60, db));
-  if (clamped <= 0) return clamped === -60 ? 0 : (clamped + 60) / 80;
-  return 0.75 + clamped / 24;
+  const clamped = Math.min(MAX_GAIN_DB, Math.max(MIN_GAIN_DB, db));
+  if (clamped <= 0) return clamped === MIN_GAIN_DB ? 0 : (clamped + 60) / 80;
+  return 0.75 + clamped / 48;
 }

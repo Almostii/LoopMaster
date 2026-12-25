@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
 import ChannelCard from "./components/ChannelCard";
 import Column from "./components/Column";
@@ -14,6 +15,7 @@ import WireLayer from "./components/WireLayer";
 import { computeWires, isExternalEnabled, isSourceEnabled, sanitizeVbanStreamName } from "./lib";
 import { useLoopMaster } from "./useLoopMaster";
 import { listAudioProcesses, processIconDataUri } from "./api";
+import { isTauriRuntime } from "./runtime";
 import {
   deviceAvailabilityLabel,
   isDeviceSelectable,
@@ -155,6 +157,8 @@ function App() {
   } = useLoopMaster();
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const routeRef = useRef(route);
+  routeRef.current = route;
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [selectedCard, setSelectedCard] = useState<
     { type: "source" | "channel" | "external"; id: string } | null
@@ -170,6 +174,43 @@ function App() {
   const [activeView, setActiveView] = useState<string>("router");
   // 手动添加网络节点对话框显隐。
   const [manualDialogOpen, setManualDialogOpen] = useState(false);
+  // 窗口最大化状态：用于在最大化时移除外层 1px 窗口边框并切换还原图标。
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    const appWindow = getCurrentWindow();
+
+    const syncMaximized = async () => {
+      try {
+        const next = await appWindow.isMaximized();
+        if (active) setIsMaximized(next);
+      } catch {
+        /* 忽略非桌面壳或窗口销毁瞬间的查询失败 */
+      }
+    };
+
+    void syncMaximized();
+    void appWindow
+      .onResized(() => {
+        void syncMaximized();
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // 检测「进程回环可能更适合改用设备捕获」的音源。
   // 场景：某些软件（如 WO Mic）的控制进程本身不产生音频，真正的声音在
@@ -450,44 +491,45 @@ function App() {
     else void doStopEngine();
   }
 
-  /** 由 socketId 推导节点信息 */
-  function resolveSocket(socketId: string): {
-    kind: "source" | "output" | "external";
-    id: string;
-    side: "in" | "out";
-  } | null {
-    for (const s of route.sources) if (s.id === socketId) return { kind: "source", id: s.id, side: "out" };
-    for (const ch of route.output_channels) {
-      if (socketId === `${ch.id}-in`) return { kind: "output", id: ch.id, side: "in" };
-      if (socketId === `${ch.id}-out`) return { kind: "output", id: ch.id, side: "out" };
-    }
-    for (const ext of route.external_outputs) {
-      if (socketId === `${ext.id}-in`) return { kind: "external", id: ext.id, side: "in" };
-    }
-    return null;
-  }
-
-  function handleConnect(fromSocketId: string, toSocketId: string) {
-    const from = resolveSocket(fromSocketId);
-    const to = resolveSocket(toSocketId);
-    if (!from || !to) return;
-    // 音源右插孔 → 输出通道左插孔
-    if (from.kind === "source" && to.kind === "output") {
-      void addSend(from.id, to.id);
-      return;
-    }
-    // 输出通道右插孔 → 外部输出左插孔
-    if (from.kind === "output" && to.kind === "external") {
-      void addSendToOutput(from.id, to.id);
-      return;
-    }
-  }
+  const handleConnect = useCallback(
+    (fromSocketId: string, toSocketId: string) => {
+      const current = routeRef.current;
+      let from: { kind: "source" | "output" | "external"; id: string; side: "in" | "out" } | null = null;
+      let to: { kind: "source" | "output" | "external"; id: string; side: "in" | "out" } | null = null;
+      for (const s of current.sources) {
+        if (s.id === fromSocketId) from = { kind: "source", id: s.id, side: "out" };
+        if (s.id === toSocketId) to = { kind: "source", id: s.id, side: "out" };
+      }
+      for (const ch of current.output_channels) {
+        if (fromSocketId === `${ch.id}-in`) from = { kind: "output", id: ch.id, side: "in" };
+        if (fromSocketId === `${ch.id}-out`) from = { kind: "output", id: ch.id, side: "out" };
+        if (toSocketId === `${ch.id}-in`) to = { kind: "output", id: ch.id, side: "in" };
+        if (toSocketId === `${ch.id}-out`) to = { kind: "output", id: ch.id, side: "out" };
+      }
+      for (const ext of current.external_outputs) {
+        if (fromSocketId === `${ext.id}-in`) from = { kind: "external", id: ext.id, side: "in" };
+        if (toSocketId === `${ext.id}-in`) to = { kind: "external", id: ext.id, side: "in" };
+      }
+      if (!from || !to) return;
+      // 音源右插孔 → 输出通道左插孔
+      if (from.kind === "source" && to.kind === "output") {
+        void addSend(from.id, to.id);
+        return;
+      }
+      // 输出通道右插孔 → 外部输出左插孔
+      if (from.kind === "output" && to.kind === "external") {
+        void addSendToOutput(from.id, to.id);
+        return;
+      }
+    },
+    [addSend, addSendToOutput],
+  );
 
   /** 点击连线选中 */
-  function handleWireClick(wireId: string) {
+  const handleWireClick = useCallback((wireId: string) => {
     setSelectedWireId(wireId);
     setSelectedCard(null);
-  }
+  }, []);
 
   function handleDeleteWire() {
     if (!selectedWireId) return;
@@ -643,12 +685,13 @@ function App() {
   }
 
   return (
-    <div className="app-container mode-stereo">
+    <div className={`app-container mode-stereo ${isMaximized ? "is-maximized" : ""}`}>
       <TitleBar
         engineState={engineState}
         onToggleEngine={handleToggleEngine}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         sidebarCollapsed={sidebarCollapsed}
+        isMaximized={isMaximized}
       />
 
       {notice && (

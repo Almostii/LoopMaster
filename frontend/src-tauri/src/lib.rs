@@ -9,13 +9,15 @@
 //! - `firewall`：Windows 防火墙检测与提权放行；
 //! - `network`：节点身份、mDNS、VBAN 桥接、内嵌 Web 控制台、配对与本地 CA；
 //! - `background`：进程自动重绑、监听抽头 pump、revision 转发与退出资源释放；
-//! - `tray`：系统托盘图标与菜单。
+//! - `tray`：系统托盘图标与菜单；
+//! - `window_style`：Windows 11 原生圆角、阴影与主题色 DWM 边框。
 
 mod background;
 mod dto;
 mod firewall;
 mod network;
 mod tray;
+mod window_style;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -794,6 +796,9 @@ fn update_settings(
         return Err(config_error_brief(error));
     }
     state.store_settings(settings.clone());
+    if let Some(window) = app.get_webview_window("main") {
+        window_style::apply_window_chrome(&window, settings.theme == "dark");
+    }
     Ok(settings)
 }
 
@@ -916,6 +921,7 @@ pub fn run() {
             }
 
             if let Some(window) = app.get_webview_window("main") {
+                window_style::apply_window_chrome(&window, settings.theme == "dark");
                 let win = window.clone();
                 let close_state = app.state::<Arc<AppState>>().inner().clone();
                 window.on_window_event(move |event| {

@@ -21,8 +21,8 @@
         "transparent": false,
         "visible": false,
         "dragDropEnabled": false,
-        "backgroundColor": "#e5e7eb",
-        "shadow": false
+        "backgroundColor": "#eef3f8",
+        "shadow": true
       }
     ],
     "security": {
