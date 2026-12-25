@@ -542,20 +542,25 @@ export default function DeviceView() {
           </div>
           {identity.network_enabled && (
             <div className="device-pair-toggle">
-              <label className="device-pair-toggle-label">
-                <input
-                  type="checkbox"
-                  checked={requirePairing}
-                  disabled={pairingBusy}
-                  onChange={(e) => void handleTogglePairing(e.target.checked)}
-                />
-                要求配对才能访问控制台
-              </label>
-              <span className="device-pair-toggle-hint">
-                {requirePairing
-                  ? "开启后，设备需扫码或输入 PIN 配对后才能控制。"
-                  : "关闭（默认）：局域网内设备扫码或打开上方地址即可直接使用，无需配对或安装证书。"}
-              </span>
+              <div className="device-pair-row">
+                <div className="device-pair-copy">
+                  <span className="device-pair-toggle-label">要求配对才能访问控制台</span>
+                  <span className="device-pair-toggle-hint">
+                    {requirePairing
+                      ? "开启后，设备需扫码或输入 PIN 配对后才能控制。"
+                      : "关闭（默认）：局域网内设备扫码或打开上方地址即可直接使用，无需配对或安装证书。"}
+                  </span>
+                </div>
+                <label className="switch" title="要求配对才能访问控制台">
+                  <input
+                    type="checkbox"
+                    checked={requirePairing}
+                    disabled={pairingBusy}
+                    onChange={(e) => void handleTogglePairing(e.target.checked)}
+                  />
+                  <span className="slider-round" />
+                </label>
+              </div>
             </div>
           )}
           {/* 防火墙放行状态：正常时一行小徽章，异常时才展示"重新放行"与说明 */}
@@ -636,7 +641,8 @@ export default function DeviceView() {
               </div>
               {identity.addresses && identity.addresses.length > 1 && (
                 <div className="device-trust-desc">
-                  检测到多个本机 IP，若手机无法打开，请在上方「本机 IP」点选与手机同网段的地址（如 `192.168.x.x`）。
+                  检测到多个本机 IP，若手机无法打开，请在上方「本机 IP」点选与手机同网段的地址（如{" "}
+                  <code className="device-inline-code">192.168.x.x</code>）。
                 </div>
               )}
             </div>
@@ -651,7 +657,7 @@ export default function DeviceView() {
             <div className="device-trust-titles">
               <div className="device-trust-title">信任的设备与配对</div>
               <div className="device-trust-subtitle">
-                为局域网设备签发访问凭证，未配对的设备将被 `/ws` 拒绝
+                为局域网设备签发访问凭证，未配对的设备将被拒绝访问
               </div>
             </div>
             <button

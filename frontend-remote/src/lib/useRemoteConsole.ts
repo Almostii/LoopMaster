@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { meterStore } from "./meterStore";
 import {
   controlMessage,
   parseMeterFrame,
@@ -57,10 +58,13 @@ export interface MonitorApi {
 export interface RemoteConsole {
   state: RemoteState | null;
   status: ConnectionStatus;
-  /** send_id → [peak_db, rms_db]（最近一帧二进制 meter 的读数）。 */
-  meters: Record<string, [number, number]>;
+  /** 服务端以 close code 4001 吊销设备凭证时为 true。 */
+  revoked: boolean;
+  /** 手动立即重连（非吊销态）。 */
+  reconnect: () => void;
   setSendGain: (sendId: string, gainDb: number) => void;
   setSendMuted: (sendId: string, muted: boolean) => void;
+  switchPreset: (presetId: string) => void;
   /** 6.3 网页端无线监听。 */
   monitor: MonitorApi;
 }
@@ -69,6 +73,16 @@ interface PendingRequest {
   resolve: (ack: AckMessage) => void;
   reject: (err: { code: string; message: string }) => void;
   timer: number;
+}
+
+interface DemoActions {
+  setSendGain: (sendId: string, gainDb: number) => void;
+  setSendMuted: (sendId: string, muted: boolean) => void;
+  switchPreset: (presetId: string) => void;
+  startMonitor: (busId?: string) => Promise<void>;
+  stopMonitor: () => Promise<void>;
+  resumeMonitor: () => Promise<void>;
+  reconnect: () => void;
 }
 
 /**
@@ -99,7 +113,7 @@ function forceStereoOpus(sdp: string): string {
 export function useRemoteConsole(): RemoteConsole {
   const [state, setState] = useState<RemoteState | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
-  const [meters, setMeters] = useState<Record<string, [number, number]>>({});
+  const [revoked, setRevoked] = useState(false);
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus>("idle");
   const [monitorError, setMonitorError] = useState<string | null>(null);
   const [availableBuses, setAvailableBuses] = useState<string[]>([]);
@@ -117,6 +131,8 @@ export function useRemoteConsole(): RemoteConsole {
   const seqRef = useRef(0);
   const lastMessageAtRef = useRef(performance.now());
   const aliveRef = useRef(true);
+  const manualConnectRef = useRef<(() => void) | null>(null);
+  const demoActionsRef = useRef<DemoActions | null>(null);
 
   // ------------------------------------------------------------------
   // 监听（Phase 6.3）内部状态
@@ -550,6 +566,42 @@ export function useRemoteConsole(): RemoteConsole {
   // ------------------------------------------------------------------
   useEffect(() => {
     aliveRef.current = true;
+
+    if (import.meta.env.DEV) {
+      const demo = new URLSearchParams(window.location.search).get("demo");
+      if (demo === "1" || demo === "stopped" || demo === "connecting" || demo === "revoked") {
+        let disposed = false;
+        let controller: { dispose: () => void } | null = null;
+        void import("./devMock").then(({ startDevMock }) => {
+          if (disposed || !aliveRef.current) return;
+          const ctrl = startDevMock(demo, {
+            setState,
+            setStatus,
+            setRevoked,
+            setAvailableBuses,
+            setMonitorStatus,
+            setMonitorError,
+            setMonitorPaused,
+            setPhonePackets,
+            setMonitorDiag,
+            onMeterFrame: (entries) => meterStore.update(entries),
+            onMeterClear: () => meterStore.clear(),
+          });
+          controller = ctrl;
+          demoActionsRef.current = ctrl;
+          manualConnectRef.current = () => ctrl.reconnect();
+        });
+        return () => {
+          disposed = true;
+          aliveRef.current = false;
+          demoActionsRef.current = null;
+          manualConnectRef.current = null;
+          controller?.dispose();
+          meterStore.clear();
+        };
+      }
+    }
+
     let attempt = 0;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | undefined;
@@ -560,6 +612,16 @@ export function useRemoteConsole(): RemoteConsole {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
       }
+      if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
+        const prev = wsRef.current;
+        wsRef.current = null;
+        try {
+          prev.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      setRevoked(false);
       setStatus(attempt === 0 ? "connecting" : "reconnecting");
       const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
       const socket = new WebSocket(`${wsProto}//${location.host}/ws`);
@@ -571,6 +633,7 @@ export function useRemoteConsole(): RemoteConsole {
         if (wsRef.current !== socket) return;
         attempt = 0;
         lastMessageAtRef.current = performance.now();
+        setRevoked(false);
         setStatus("connected");
         // S3-4：回前台/网络切换恢复——有监听意图时自动重新协商。
         if (monitorActiveRef.current && busRef.current) {
@@ -582,16 +645,7 @@ export function useRemoteConsole(): RemoteConsole {
         if (wsRef.current !== socket) return;
         lastMessageAtRef.current = performance.now();
         if (event.data instanceof ArrayBuffer) {
-          const entries = parseMeterFrame(event.data);
-          if (entries.length === 0) {
-            setMeters({});
-            return;
-          }
-          const next: Record<string, [number, number]> = {};
-          for (const entry of entries) {
-            next[entry.id] = [entry.peak_db, entry.rms_db];
-          }
-          setMeters(next);
+          meterStore.update(parseMeterFrame(event.data));
         } else if (typeof event.data === "string") {
           try {
             const message = JSON.parse(event.data) as Record<string, unknown>;
@@ -647,11 +701,13 @@ export function useRemoteConsole(): RemoteConsole {
         if (wsRef.current !== socket) return;
         wsRef.current = null;
         clearPendingRequests("disconnected", "控制连接已断开");
+        meterStore.clear();
         if (!aliveRef.current) return;
         // 4001 表示设备已被桌面端吊销/忘记：停止无意义重连。
         if (event.code === 4001) {
           teardownPeer();
           monitorActiveRef.current = false;
+          setRevoked(true);
           setStatus("disconnected");
           setMonStatus("permission_required");
           return;
@@ -675,6 +731,11 @@ export function useRemoteConsole(): RemoteConsole {
           // 忽略关闭异常
         }
       };
+    };
+
+    manualConnectRef.current = () => {
+      attempt = 0;
+      connect();
     };
     connect();
 
@@ -711,10 +772,12 @@ export function useRemoteConsole(): RemoteConsole {
 
     return () => {
       aliveRef.current = false;
+      manualConnectRef.current = null;
       window.clearInterval(heartbeat);
       document.removeEventListener("visibilitychange", onVisibility);
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       clearPendingRequests("unmounted", "组件已卸载");
+      meterStore.clear();
       teardownPeer();
       if (audioRef.current) {
         audioRef.current.remove();
@@ -735,16 +798,42 @@ export function useRemoteConsole(): RemoteConsole {
   }, []);
 
   const setSendGain = useCallback(
-    (sendId: string, gainDb: number) => sendFire("set_send_gain", { send_id: sendId, gain_db: gainDb }),
+    (sendId: string, gainDb: number) => {
+      if (demoActionsRef.current) {
+        demoActionsRef.current.setSendGain(sendId, gainDb);
+        return;
+      }
+      sendFire("set_send_gain", { send_id: sendId, gain_db: gainDb });
+    },
     [sendFire],
   );
   const setSendMuted = useCallback(
-    (sendId: string, muted: boolean) => sendFire("set_send_muted", { send_id: sendId, muted }),
+    (sendId: string, muted: boolean) => {
+      if (demoActionsRef.current) {
+        demoActionsRef.current.setSendMuted(sendId, muted);
+        return;
+      }
+      sendFire("set_send_muted", { send_id: sendId, muted });
+    },
+    [sendFire],
+  );
+  const switchPreset = useCallback(
+    (presetId: string) => {
+      if (demoActionsRef.current) {
+        demoActionsRef.current.switchPreset(presetId);
+        return;
+      }
+      sendFire("switch_preset", { preset_id: presetId });
+    },
     [sendFire],
   );
 
   const startMonitor = useCallback(
     async (busId?: string) => {
+      if (demoActionsRef.current) {
+        await demoActionsRef.current.startMonitor(busId);
+        return;
+      }
       const target = busId ?? availableBuses[0] ?? null;
       if (!target) {
         setMonitorError("无可监听的输出通道（引擎未运行）");
@@ -761,11 +850,19 @@ export function useRemoteConsole(): RemoteConsole {
   );
 
   const stopMonitor = useCallback(async () => {
+    if (demoActionsRef.current) {
+      await demoActionsRef.current.stopMonitor();
+      return;
+    }
     await stopMonitorInternal();
   }, [stopMonitorInternal]);
 
   /** 手势内恢复播放（自动播放被浏览器拦截时的兜底）。 */
   const resumeMonitor = useCallback(async () => {
+    if (demoActionsRef.current) {
+      await demoActionsRef.current.resumeMonitor();
+      return;
+    }
     const audio = ensureAudio();
     try {
       await audio.play();
@@ -775,12 +872,18 @@ export function useRemoteConsole(): RemoteConsole {
     }
   }, [ensureAudio]);
 
+  const reconnect = useCallback(() => {
+    manualConnectRef.current?.();
+  }, []);
+
   return {
     state,
     status,
-    meters,
+    revoked,
+    reconnect,
     setSendGain,
     setSendMuted,
+    switchPreset,
     monitor: {
       status: monitorStatus,
       availableBuses,

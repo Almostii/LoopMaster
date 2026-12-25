@@ -45,6 +45,8 @@ export default function WireLayer({
     sourceIsRight: boolean;
     hoverEl: Element | null;
   } | null>(null);
+  const onConnectRef = useRef(onConnect);
+  onConnectRef.current = onConnect;
   const hoveredSocketsRef = useRef<Set<Element>>(new Set());
   const [, forceRender] = useState(0);
 
@@ -128,29 +130,56 @@ export default function WireLayer({
     };
   }
 
+  /** 磁吸命中测试：优先精确命中插孔，其次回退到 22px 半径内最近的有效目标插孔。 */
+  function findSnapTarget(
+    sourceEl: Element,
+    clientX: number,
+    clientY: number,
+  ): Element | null {
+    const hit = document.elementFromPoint(clientX, clientY)?.closest(".socket") ?? null;
+    if (hit && isValidPair(sourceEl, hit)) {
+      return hit;
+    }
+    const SNAP_RADIUS_PX = 22;
+    let best: Element | null = null;
+    let bestDist = SNAP_RADIUS_PX;
+    for (const el of document.querySelectorAll("[data-socket-id].socket")) {
+      if (!isValidPair(sourceEl, el)) continue;
+      const rect = el.getBoundingClientRect();
+      const dist = Math.hypot(
+        clientX - (rect.left + rect.width / 2),
+        clientY - (rect.top + rect.height / 2),
+      );
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = el;
+      }
+    }
+    return best;
+  }
+
   // 事件：在 SVG 的父容器（拓扑视口）上做事件委托，捕获插孔拖拽与连线点击
   useEffect(() => {
     const container = svgRef.current?.parentElement;
     if (!container) return;
 
     function onPointerDown(e: PointerEvent) {
-      const target = e.target as Element;
-      if (target.classList.contains("socket")) {
-        e.preventDefault();
-        e.stopPropagation();
-        const svg = svgRef.current!;
-        const svgRect = svg.getBoundingClientRect();
-        const p1 = socketCenter(target, svgRect);
-        dragRef.current = {
-          sourceEl: target,
-          sourceIsRight: isRightSocket(target),
-          hoverEl: null,
-        };
-        setTemp({
-          from: p1,
-          to: { x: e.clientX - svgRect.left, y: e.clientY - svgRect.top },
-        });
-      }
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      const target = (e.target as Element | null)?.closest(".socket") ?? null;
+      if (!target || !svgRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const svgRect = svgRef.current.getBoundingClientRect();
+      const p1 = socketCenter(target, svgRect);
+      dragRef.current = {
+        sourceEl: target,
+        sourceIsRight: isRightSocket(target),
+        hoverEl: null,
+      };
+      setTemp({
+        from: p1,
+        to: { x: e.clientX - svgRect.left, y: e.clientY - svgRect.top },
+      });
     }
 
     container.addEventListener("pointerdown", onPointerDown);
@@ -158,9 +187,9 @@ export default function WireLayer({
   }, [svgRef]);
 
   // 全局指针移动与松开：绘制临时连线 + 吸附
-  // 注意：必须使用 pointer 事件而非 mouse 事件。onPointerDown 中对
-  // pointerdown 调用了 preventDefault()，这会抑制浏览器生成的兼容 mouse
-  // 事件（mousemove/mouseup），若此处用 mouse 监听则拖拽完全收不到事件。
+  // 注意：
+  // 1) 必须使用 pointer 事件而非 mouse 事件（pointerdown preventDefault 会抑制兼容 mouse 事件）。
+  // 2) 通过 onConnectRef 读取最新回调，避免依赖 onConnect 导致 30Hz 电平刷新触发 cleanup 误取消拖拽。
   useEffect(() => {
     function onMove(e: PointerEvent) {
       const drag = dragRef.current;
@@ -168,12 +197,7 @@ export default function WireLayer({
       const svgRect = svgRef.current.getBoundingClientRect();
       const p1 = socketCenter(drag.sourceEl, svgRect);
 
-      // 通过 elementFromPoint 判断当前悬停的插孔
-      let hover: Element | null = null;
-      const hit = document.elementFromPoint(e.clientX, e.clientY);
-      if (hit && hit.classList.contains("socket") && isValidPair(drag.sourceEl, hit)) {
-        hover = hit;
-      }
+      const hover = findSnapTarget(drag.sourceEl, e.clientX, e.clientY);
       if (drag.hoverEl && drag.hoverEl !== hover) {
         drag.hoverEl.classList.remove("snap-target");
       }
@@ -198,15 +222,16 @@ export default function WireLayer({
       setTemp(null);
     }
 
-    function onUp() {
+    function onUp(e: PointerEvent) {
       const drag = dragRef.current;
       if (!drag) return;
-      if (drag.hoverEl && isValidPair(drag.sourceEl, drag.hoverEl)) {
-        const fromEl = drag.sourceIsRight ? drag.sourceEl : drag.hoverEl;
-        const toEl = drag.sourceIsRight ? drag.hoverEl : drag.sourceEl;
+      const target = findSnapTarget(drag.sourceEl, e.clientX, e.clientY) ?? drag.hoverEl;
+      if (target && isValidPair(drag.sourceEl, target)) {
+        const fromEl = drag.sourceIsRight ? drag.sourceEl : target;
+        const toEl = drag.sourceIsRight ? target : drag.sourceEl;
         const fromId = fromEl.getAttribute("data-socket-id");
         const toId = toEl.getAttribute("data-socket-id");
-        if (fromId && toId) onConnect(fromId, toId);
+        if (fromId && toId) onConnectRef.current(fromId, toId);
       }
       cancelDrag();
     }
@@ -222,7 +247,7 @@ export default function WireLayer({
       window.removeEventListener("blur", cancelDrag);
       cancelDrag();
     };
-  }, [onConnect, svgRef]);
+  }, [svgRef]);
 
   return (
     <svg ref={svgRef} className="wires-svg-layer">

@@ -233,11 +233,14 @@ export default function MonitorCard({
                 </div>
                 <div className="option-row">
                   <span className="option-label">静音 (Mute)</span>
-                  <input
-                    type="checkbox"
-                    checked={send.muted}
-                    onChange={(e) => onSetMuted(send.id, e.target.checked)}
-                  />
+                  <label className="switch switch-sm switch-danger" title="切换静音">
+                    <input
+                      type="checkbox"
+                      checked={send.muted}
+                      onChange={(e) => onSetMuted(send.id, e.target.checked)}
+                    />
+                    <span className="slider-round" />
+                  </label>
                 </div>
                 <ChannelMapEditor
                   channelMap={send.channel_map}

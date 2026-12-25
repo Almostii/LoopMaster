@@ -20,14 +20,33 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-
-/// 进程级配置写入互斥锁：串行化同路径并发写盘，避免临时文件与重命名互相踩踏。
-static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 当前配置 schema 版本。
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// 默认预设 ID 与名称。
+pub const DEFAULT_PRESET_ID: &str = "preset-default";
+pub const DEFAULT_PRESET_NAME: &str = "默认预设";
+
+/// 单条路由场景预设（独立保存一份可校验的 `RouteGraph`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoutePreset {
+    pub id: String,
+    pub name: String,
+    pub graph: RouteGraph,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+/// 当前 Unix 秒时间戳。
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// 应用配置：schema 有版本，加载时按版本校验。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,6 +59,12 @@ pub struct AppConfig {
     /// 网络功能配置（mDNS 身份与开关）。
     #[serde(default)]
     pub network: NetworkConfig,
+    /// 多场景路由预设列表（旧版配置缺省为空，由 `ensure_presets()` 按需补齐默认预设）。
+    #[serde(default)]
+    pub presets: Vec<RoutePreset>,
+    /// 当前激活预设 ID。
+    #[serde(default)]
+    pub active_preset_id: Option<String>,
 }
 
 /// 网络功能配置（Phase 1 mDNS）。
@@ -70,6 +95,10 @@ pub struct NetworkConfig {
     pub require_pairing: bool,
 }
 
+/// 进程级配置写入互斥锁：串行化同路径并发写盘，避免临时文件与重命名互相踩踏。
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 impl AppConfig {
     /// 以当前 schema 版本创建配置。
     pub fn new(graph: RouteGraph) -> Self {
@@ -78,6 +107,35 @@ impl AppConfig {
             graph,
             ui_state: UiState::default(),
             network: NetworkConfig::default(),
+            presets: Vec::new(),
+            active_preset_id: None,
+        }
+    }
+
+    /// 确保预设列表至少包含 1 项且 `active_preset_id` 合法，同时保持 `self.graph` 与激活预设一致。
+    /// 不在 `from_json` 内隐式调用，以兼容旧版配置往返断言。
+    pub fn ensure_presets(&mut self) {
+        if self.presets.is_empty() {
+            self.presets.push(RoutePreset {
+                id: DEFAULT_PRESET_ID.into(),
+                name: DEFAULT_PRESET_NAME.into(),
+                graph: self.graph.clone(),
+                updated_at_unix: now_unix_secs(),
+            });
+            self.active_preset_id = Some(DEFAULT_PRESET_ID.into());
+            return;
+        }
+        let valid_active = self
+            .active_preset_id
+            .as_deref()
+            .is_some_and(|id| self.presets.iter().any(|p| p.id == id));
+        if !valid_active {
+            self.active_preset_id = Some(self.presets[0].id.clone());
+        }
+        if let Some(active_id) = self.active_preset_id.as_deref() {
+            if let Some(active) = self.presets.iter().find(|p| p.id == active_id) {
+                self.graph = active.graph.clone();
+            }
         }
     }
 
@@ -106,6 +164,10 @@ impl AppConfig {
         // 避免旧配置永远无法通过加载校验。
         config.graph.sanitize_vban_stream_names();
         config.graph.validate()?;
+        for preset in &mut config.presets {
+            preset.graph.sanitize_vban_stream_names();
+            preset.graph.validate()?;
+        }
         Ok(config)
     }
 
@@ -255,6 +317,8 @@ fn migrate_v1(config: V1Config) -> Result<AppConfig, ConfigError> {
         },
         ui_state: config.ui_state,
         network: config.network,
+        presets: Vec::new(),
+        active_preset_id: None,
     })
 }
 
@@ -543,5 +607,71 @@ mod v2_tests {
         let old: SinkSpec = serde_json::from_str(old_json).unwrap();
         assert_eq!(old.kind, K::Device);
         assert_eq!(old.stream_name, None);
+    }
+
+    #[test]
+    fn presets_round_trip_and_legacy_ensure_presets() {
+        let mut config = AppConfig::new(graph());
+        assert!(config.presets.is_empty());
+        assert!(config.active_preset_id.is_none());
+
+        // 旧版无 presets 字段 JSON 反序列化后调用 ensure_presets 自动补齐默认预设
+        let raw = serde_json::to_vec(&config).unwrap();
+        let mut loaded = AppConfig::from_json(&raw).unwrap();
+        assert!(loaded.presets.is_empty());
+        loaded.ensure_presets();
+        assert_eq!(loaded.presets.len(), 1);
+        assert_eq!(loaded.active_preset_id.as_deref(), Some(DEFAULT_PRESET_ID));
+        assert_eq!(loaded.presets[0].graph, graph());
+
+        // 多预设 round-trip
+        config.presets.push(RoutePreset {
+            id: "preset-game".into(),
+            name: "游戏开黑".into(),
+            graph: graph(),
+            updated_at_unix: 100,
+        });
+        config.presets.push(RoutePreset {
+            id: "preset-meet".into(),
+            name: "会议办公".into(),
+            graph: RouteGraph::default(),
+            updated_at_unix: 200,
+        });
+        config.active_preset_id = Some("preset-meet".into());
+        let reloaded = AppConfig::from_json(&config.to_json().unwrap()).unwrap();
+        assert_eq!(reloaded.presets.len(), 2);
+        assert_eq!(reloaded.active_preset_id.as_deref(), Some("preset-meet"));
+        let mut synced = reloaded.clone();
+        synced.ensure_presets();
+        assert_eq!(synced.graph, RouteGraph::default());
+    }
+
+    #[test]
+    fn invalid_preset_graph_is_rejected_on_load() {
+        let mut config = AppConfig::new(graph());
+        config.presets.push(RoutePreset {
+            id: "bad".into(),
+            name: "损坏预设".into(),
+            graph: RouteGraph {
+                sources: Vec::new(),
+                buses: Vec::new(),
+                sinks: Vec::new(),
+                sends: vec![SendSpec::SourceToBus {
+                    id: SendId("orphan".into()),
+                    source_id: SourceId("missing-src".into()),
+                    bus_id: BusId("missing-bus".into()),
+                    gain_db: 0.0,
+                    muted: false,
+                    enabled: true,
+                    channel_map: Vec::new(),
+                }],
+            },
+            updated_at_unix: 0,
+        });
+        let bytes = config.to_json().unwrap();
+        assert!(matches!(
+            AppConfig::from_json(&bytes).unwrap_err(),
+            ConfigError::Graph(_)
+        ));
     }
 }

@@ -23,7 +23,10 @@ pub mod state;
 pub mod web_server;
 
 pub use command::EngineCommand;
-pub use config::{AppConfig, ConfigError, NetworkConfig, UiState, CURRENT_SCHEMA_VERSION};
+pub use config::{
+    now_unix_secs, AppConfig, ConfigError, NetworkConfig, RoutePreset, UiState,
+    CURRENT_SCHEMA_VERSION, DEFAULT_PRESET_ID, DEFAULT_PRESET_NAME,
+};
 pub use engine::EngineService;
 pub use error::ServiceError;
 pub use event::{ServiceEvent, ServiceEventReceiver};
@@ -42,7 +45,9 @@ pub use rebind::{
     ReboundEndpoint, ReboundNodeKind,
 };
 pub use route::{RouteEdit, RouteEditor};
-pub use state::{local_ipv4_addresses, AppSettings, NodeIdentityBrief, StateHub};
+pub use state::{
+    local_ipv4_addresses, AppSettings, NodeIdentityBrief, PresetSummary, PresetSwitchHook, StateHub,
+};
 pub use web_server::{
     auth::{AuthState, DeviceSummary, PairingInfo},
     local_ca_status, tls_dir_for, CaTrustStatus, WebServerConfig, WebServerError, WebServerHandle,

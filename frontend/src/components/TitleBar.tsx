@@ -7,11 +7,13 @@ export default function TitleBar({
   onToggleEngine,
   onToggleSidebar,
   sidebarCollapsed,
+  isMaximized = false,
 }: {
   engineState: EngineStateBrief;
   onToggleEngine: (running: boolean) => void;
   onToggleSidebar?: () => void;
   sidebarCollapsed?: boolean;
+  isMaximized?: boolean;
 }) {
   // 后端 as_str() 返回首字母大写（"Stopped" 等），前端匹配需大小写不敏感。
   const stateKey = engineState.state.toLowerCase();
@@ -93,19 +95,19 @@ export default function TitleBar({
             title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
           >
             <svg
-              width="14"
-              height="14"
+              width="15"
+              height="15"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2"
+              strokeWidth="1.8"
               strokeLinecap="round"
               strokeLinejoin="round"
             >
-              {sidebarCollapsed ? (
-                <polyline points="9 18 15 12 9 6" />
-              ) : (
-                <polyline points="15 18 9 12 15 6" />
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+              {!sidebarCollapsed && (
+                <line x1="5.5" y1="8.5" x2="6.8" y2="8.5" />
               )}
             </svg>
           </button>
@@ -149,12 +151,19 @@ export default function TitleBar({
             type="button"
             className="win-btn win-btn-max"
             onClick={handleToggleMaximize}
-            aria-label="最大化"
-            title="最大化"
+            aria-label={isMaximized ? "还原" : "最大化"}
+            title={isMaximized ? "还原" : "最大化"}
           >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
-              <rect x="0.5" y="0.5" width="9" height="9" />
-            </svg>
+            {isMaximized ? (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
+                <path d="M2.5 2.5V0.5H9.5V7.5H7.5" />
+                <rect x="0.5" y="2.5" width="7" height="7" />
+              </svg>
+            ) : (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
+                <rect x="0.5" y="0.5" width="9" height="9" />
+              </svg>
+            )}
           </button>
           <button
             type="button"
