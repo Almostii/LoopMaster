@@ -168,6 +168,10 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                         .as_ref()
                         .map(|m| is_monitor_action(&m.action))
                         .unwrap_or(false);
+                    let is_preset = parsed
+                        .as_ref()
+                        .map(|m| m.action == "switch_preset")
+                        .unwrap_or(false);
                     if is_monitor {
                         let Some(control) = parsed else {
                             continue;
@@ -184,6 +188,20 @@ async fn handle_socket(socket: WebSocket, state: WsState, device: Option<DeviceS
                         else {
                             continue;
                         };
+                        if out_tx.send(Message::Text(response.into())).await.is_err() {
+                            break;
+                        }
+                    } else if is_preset {
+                        let Some(control) = parsed else {
+                            continue;
+                        };
+                        let response = handle_switch_preset_control(
+                            &state.hub,
+                            control_allowed,
+                            control,
+                            &mut seq_cache,
+                        )
+                        .await;
                         if out_tx.send(Message::Text(response.into())).await.is_err() {
                             break;
                         }
@@ -293,6 +311,68 @@ fn is_monitor_action(action: &str) -> bool {
         action,
         "monitor_start" | "webrtc_offer" | "webrtc_ice_candidate" | "monitor_stop"
     )
+}
+
+/// 处理 `switch_preset` 上行控制指令：遵循 seq 幂等与权限校验。
+/// 若桌面壳注册了 `PresetSwitchHook`，则经 `spawn_blocking` 执行完整设备重绑与引擎重载。
+async fn handle_switch_preset_control(
+    hub: &Arc<StateHub>,
+    allowed: bool,
+    control: ControlMessage,
+    cache: &mut SeqCache,
+) -> String {
+    let seq = control.seq;
+    if let Some(cached) = cache.get(&seq) {
+        return cached.clone();
+    }
+    let response = if !allowed {
+        json!({
+            "seq": seq,
+            "error": "rejected",
+            "code": "permission_required",
+            "message": "当前设备无控制权限",
+        })
+        .to_string()
+    } else if let Some(preset_id) = control.data.get("preset_id").and_then(|v| v.as_str()) {
+        let preset_id_owned = preset_id.to_owned();
+        let res = if let Some(hook) = hub.preset_switch_hook() {
+            let id_for_hook = preset_id_owned.clone();
+            tokio::task::spawn_blocking(move || hook(&id_for_hook))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(crate::error::ServiceError::Rejected {
+                        reason: e.to_string(),
+                    })
+                })
+        } else {
+            hub.select_preset(&preset_id_owned).map(|_| ())
+        };
+        match res {
+            Ok(()) => json!({
+                "seq": seq,
+                "ack": "switch_preset",
+                "preset_id": preset_id_owned,
+            })
+            .to_string(),
+            Err(err) => json!({
+                "seq": seq,
+                "error": "rejected",
+                "code": "preset_switch_failed",
+                "message": err.to_string(),
+            })
+            .to_string(),
+        }
+    } else {
+        json!({
+            "seq": seq,
+            "error": "rejected",
+            "code": "invalid_request",
+            "message": "缺少 preset_id",
+        })
+        .to_string()
+    };
+    cache.insert(seq, response.clone());
+    response
 }
 
 /// 处理监听信令 action（seq 幂等与既有控制通道一致）。
@@ -748,6 +828,12 @@ fn get_bool(value: &serde_json::Value, key: &str) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
+struct PresetBriefDto {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
 struct InitialState {
     state_revision: u64,
     engine_status: String,
@@ -758,6 +844,10 @@ struct InitialState {
     sends: Vec<SendDto>,
     /// 6.3：当前可监听的输出通道（bus）id 列表（S2-4，避免重复建模）。
     monitor_available: Vec<String>,
+    /// 当前激活的场景预设 ID。
+    active_preset_id: String,
+    /// 可切换的场景预设清单。
+    presets: Vec<PresetBriefDto>,
 }
 
 #[derive(Serialize)]
@@ -823,6 +913,15 @@ fn build_initial_state(hub: &StateHub) -> InitialState {
         .map(|(bus, _)| bus.0)
         .collect();
     monitor_available.sort();
+    let active_preset_id = hub.active_preset_id();
+    let presets = hub
+        .preset_summaries()
+        .into_iter()
+        .map(|p| PresetBriefDto {
+            id: p.id,
+            name: p.name,
+        })
+        .collect();
 
     InitialState {
         state_revision: hub.revision(),
@@ -832,6 +931,8 @@ fn build_initial_state(hub: &StateHub) -> InitialState {
             .unwrap_or_else(|| "stopped".to_owned()),
         sample_rate: INTERNAL_SAMPLE_RATE,
         monitor_available,
+        active_preset_id,
+        presets,
         sources: graph
             .sources
             .iter()
@@ -1211,5 +1312,61 @@ mod tests {
         assert!(!cache.responses.contains_key(&0), "最旧 seq 应被淘汰");
         assert_eq!(cache.responses.len(), MAX_SEQ_CACHE);
         assert!(cache.responses.contains_key(&(MAX_SEQ_CACHE as u64 + 9)));
+    }
+
+    #[tokio::test]
+    async fn switch_preset_control_checks_permission_and_idempotency() {
+        let hub = Arc::new(temp_hub());
+        let p2 = hub.create_preset("游戏模式".into(), false).unwrap();
+        let state = build_initial_state(&hub);
+        assert_eq!(state.presets.len(), 2);
+        assert_eq!(state.active_preset_id, hub.active_preset_id());
+
+        let mut cache = SeqCache::default();
+        // 无权限拒绝
+        let denied = handle_switch_preset_control(
+            &hub,
+            false,
+            ControlMessage {
+                seq: 1,
+                action: "switch_preset".into(),
+                data: json!({ "preset_id": p2.id }),
+            },
+            &mut cache,
+        )
+        .await;
+        assert!(
+            denied.contains(r#""code":"permission_required""#),
+            "{denied}"
+        );
+        assert_ne!(hub.active_preset_id(), p2.id);
+
+        // 允许后成功切换，重复 seq 幂等回放
+        let ok = handle_switch_preset_control(
+            &hub,
+            true,
+            ControlMessage {
+                seq: 2,
+                action: "switch_preset".into(),
+                data: json!({ "preset_id": p2.id }),
+            },
+            &mut cache,
+        )
+        .await;
+        assert!(ok.contains(r#""ack":"switch_preset""#), "{ok}");
+        assert_eq!(hub.active_preset_id(), p2.id);
+
+        let replay = handle_switch_preset_control(
+            &hub,
+            true,
+            ControlMessage {
+                seq: 2,
+                action: "switch_preset".into(),
+                data: json!({ "preset_id": "missing" }),
+            },
+            &mut cache,
+        )
+        .await;
+        assert_eq!(replay, ok);
     }
 }

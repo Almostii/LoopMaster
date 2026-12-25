@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addManualVbanNode,
   applyRouteEdit,
+  createPreset,
+  deletePreset,
+  duplicatePreset,
   getEngineState,
   getNetworkNodes,
   getNodeIdentity,
@@ -9,6 +12,7 @@ import {
   getSettings,
   listAudioProcesses,
   listDevices,
+  listPresets,
   loadConfig,
   onDeviceLost,
   onDeviceRestored,
@@ -19,10 +23,12 @@ import {
   onNodeResolved,
   onProcessRestored,
   onStateRevisionChanged,
+  renamePreset,
   requestReconnect,
   saveConfig,
   startEngine,
   stopEngine,
+  switchPreset,
   updateSettings as apiUpdateSettings,
   type RouteEditRequest,
 } from "./api";
@@ -33,6 +39,8 @@ import type {
   EngineStateBrief,
   EngineStatsEvent,
   NetworkNodeBrief,
+  PresetSummary,
+  PresetSwitchReport,
   ProcessBrief,
   RouteProfileSnapshot,
 } from "./types";
@@ -62,6 +70,8 @@ export function useLoopMaster() {
   const [stats, setStats] = useState<EngineStatsEvent | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [loading, setLoading] = useState(false);
+  const [presets, setPresets] = useState<PresetSummary[]>([]);
+  const [presetBusy, setPresetBusy] = useState(false);
   const [settings, setSettings] = useState<AppSettings>({
     theme: "light",
     start_on_boot: false,
@@ -143,6 +153,146 @@ export function useLoopMaster() {
     }
   }, [showNotice]);
 
+  const refreshPresets = useCallback(async () => {
+    try {
+      setPresets(await listPresets());
+    } catch {
+      /* 浏览器预览或未初始化时保持空列表 */
+    }
+  }, []);
+
+  const announcePresetReport = useCallback(
+    (report: PresetSwitchReport, prefix = "已切换到预设") => {
+      if (report.engine_restarted) {
+        showNotice(`${prefix}「${report.active_preset_name}」并重载引擎`);
+      } else if (report.engine_stopped_reason) {
+        showNotice(
+          `${prefix}「${report.active_preset_name}」（引擎已停止：${report.engine_stopped_reason}）`,
+          "info",
+        );
+      } else {
+        showNotice(`${prefix}「${report.active_preset_name}」`);
+      }
+    },
+    [showNotice],
+  );
+
+  const doSwitchPreset = useCallback(
+    async (presetId: string) => {
+      if (presetBusy) return false;
+      setPresetBusy(true);
+      try {
+        const report = await switchPreset(presetId);
+        setPresets(report.presets);
+        announcePresetReport(report);
+        await Promise.all([refreshRoute(), refreshEngineState()]);
+        return true;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [presetBusy, announcePresetReport, refreshRoute, refreshEngineState, showNotice],
+  );
+
+  const doCreatePreset = useCallback(
+    async (name: string, fromCurrent: boolean, activate: boolean) => {
+      if (presetBusy) return false;
+      setPresetBusy(true);
+      try {
+        const report = await createPreset(name, fromCurrent, activate);
+        setPresets(report.presets);
+        if (activate) {
+          announcePresetReport(report, "已创建并切换到预设");
+          await Promise.all([refreshRoute(), refreshEngineState()]);
+        } else {
+          showNotice(`已创建预设「${name.trim()}」`);
+        }
+        return true;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [presetBusy, announcePresetReport, refreshRoute, refreshEngineState, showNotice],
+  );
+
+  const doDuplicatePreset = useCallback(
+    async (sourceId: string, name: string | null = null, activate = false) => {
+      if (presetBusy) return false;
+      setPresetBusy(true);
+      try {
+        const report = await duplicatePreset(sourceId, name, activate);
+        setPresets(report.presets);
+        if (activate) {
+          announcePresetReport(report, "已复制并切换到预设");
+          await Promise.all([refreshRoute(), refreshEngineState()]);
+        } else {
+          showNotice("已复制预设");
+        }
+        return true;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [presetBusy, announcePresetReport, refreshRoute, refreshEngineState, showNotice],
+  );
+
+  const doRenamePreset = useCallback(
+    async (presetId: string, name: string) => {
+      if (presetBusy) return false;
+      setPresetBusy(true);
+      try {
+        const next = await renamePreset(presetId, name);
+        setPresets(next);
+        showNotice(`已重命名为「${name.trim()}」`);
+        return true;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [presetBusy, showNotice],
+  );
+
+  const doDeletePreset = useCallback(
+    async (presetId: string) => {
+      if (presetBusy) return false;
+      setPresetBusy(true);
+      try {
+        const report = await deletePreset(presetId);
+        setPresets(report.presets);
+        await Promise.all([refreshRoute(), refreshEngineState()]);
+        if (report.engine_restarted) {
+          showNotice(`已删除预设，已切换至「${report.active_preset_name}」并重载引擎`);
+        } else if (report.engine_stopped_reason) {
+          showNotice(
+            `已删除预设，已切换至「${report.active_preset_name}」（引擎已停止：${report.engine_stopped_reason}）`,
+            "info",
+          );
+        } else {
+          showNotice("已删除预设");
+        }
+        return true;
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        return false;
+      } finally {
+        setPresetBusy(false);
+      }
+    },
+    [presetBusy, refreshRoute, refreshEngineState, showNotice],
+  );
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -212,9 +362,10 @@ export function useLoopMaster() {
         if (busyRef.current) return false;
         busyRef.current = true;
       }
-      let succeeded = false;
+      let editApplied = false;
       try {
         await applyRouteEdit(req);
+        editApplied = true;
         if (isSend) {
           // send 级热更新：草稿与运行中引擎已同步，无需重启。
           showNotice(okMessage);
@@ -229,13 +380,12 @@ export function useLoopMaster() {
             showNotice(okMessage);
           }
         }
-        succeeded = true;
       } catch (e) {
         showNotice(formatError(e), "error");
       } finally {
         if (!isSend) busyRef.current = false;
-        // 只有编辑和运行态同步都成功后才持久化；send 热更新走防抖写盘避免并发竞态。
-        if (succeeded) {
+        // 路由编辑成功后即持久化（即便后续自动重启因拓扑尚不完整而失败，也不丢已连接的半段连线）。
+        if (editApplied) {
           if (isSend) scheduleSaveConfig();
           else await flushSaveConfig();
         }
@@ -244,7 +394,7 @@ export function useLoopMaster() {
           await refreshEngineState();
         }
       }
-      return succeeded;
+      return editApplied;
     },
     [showNotice, refreshRoute, refreshEngineState, scheduleSaveConfig, flushSaveConfig],
   );
@@ -775,14 +925,15 @@ function cleanProcessName(name: string): string {
       }
       if (!active) return;
       if (loaded) {
-        // 已加载配置：直接刷新快照，不建立默认拓扑。
-        await refreshRoute();
+        // 已加载配置：直接刷新快照与预设列表，不建立默认拓扑。
+        await Promise.all([refreshRoute(), refreshPresets()]);
       } else {
         // 无配置文件：刷新空快照后建立默认拓扑（仅首启/清空时）。
         await refreshRoute();
         await ensureDefaultTopology();
         // 默认拓扑建立后自动持久化一次，避免下次启动又走默认初始化。
         await saveConfig().catch(() => {});
+        await refreshPresets();
       }
     })();
 
@@ -799,9 +950,10 @@ function cleanProcessName(name: string): string {
           reconnecting: "正在重连",
           failed: "启动失败",
         };
+        const stateKey = payload.state.toLowerCase();
         setNotice({
-          text: `引擎状态：${labels[payload.state] ?? payload.state}`,
-          kind: payload.state === "failed" || payload.state === "degraded" ? "error" : "info",
+          text: `引擎状态：${labels[stateKey] ?? payload.state}`,
+          kind: stateKey === "failed" || stateKey === "degraded" ? "error" : "info",
         });
       }),
     );
@@ -857,6 +1009,7 @@ function cleanProcessName(name: string): string {
           revSyncTimer = null;
           if (active && !busyRef.current) {
             void refreshRoute();
+            void refreshPresets();
           }
         }, 100);
       }),
@@ -908,7 +1061,7 @@ function cleanProcessName(name: string): string {
       }
       for (const fn of unlisteners) fn();
     };
-  }, [refreshAll, refreshDevices, refreshProcesses, refreshRoute, refreshEngineState, ensureDefaultTopology, showNotice, doStartEngine]);
+  }, [refreshAll, refreshDevices, refreshProcesses, refreshRoute, refreshEngineState, refreshPresets, ensureDefaultTopology, showNotice, doStartEngine]);
 
   const meterLevel = useMemo(() => {
     if (!stats) return 0;
@@ -1006,9 +1159,17 @@ function cleanProcessName(name: string): string {
     stats,
     notice,
     loading,
+    presets,
+    presetBusy,
     settings,
     loadSettings,
     updateSettings,
+    refreshPresets,
+    doSwitchPreset,
+    doCreatePreset,
+    doDuplicatePreset,
+    doRenamePreset,
+    doDeletePreset,
     meterLevel,
     sendMeter,
     nodeMeter,
