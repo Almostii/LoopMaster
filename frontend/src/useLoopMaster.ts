@@ -799,9 +799,10 @@ function cleanProcessName(name: string): string {
           reconnecting: "正在重连",
           failed: "启动失败",
         };
+        const stateKey = payload.state.toLowerCase();
         setNotice({
-          text: `引擎状态：${labels[payload.state] ?? payload.state}`,
-          kind: payload.state === "failed" || payload.state === "degraded" ? "error" : "info",
+          text: `引擎状态：${labels[stateKey] ?? payload.state}`,
+          kind: stateKey === "failed" || stateKey === "degraded" ? "error" : "info",
         });
       }),
     );

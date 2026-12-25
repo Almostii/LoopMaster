@@ -9,9 +9,9 @@ mod imp {
     /// Windows 11 原生 8px 圆角（最大化时 DWM 自动切回直角）。
     const DWMWCP_ROUND: u32 = 2;
 
-    /// COLORREF 格式 `0x00BBGGRR`：柔和边框色，避免无边框阴影恢复后出现刺眼黑边。
-    const BORDER_COLOR_LIGHT: u32 = 0x00E4_DAD2; // #d2dae4
-    const BORDER_COLOR_DARK: u32 = 0x0054_463C; // #3c4654
+    /// COLORREF 格式 `0x00BBGGRR`：纯中性银灰/石墨边框色，避免无边框阴影出现刺眼黑边。
+    const BORDER_COLOR_LIGHT: u32 = 0x00D6_D1D1; // #d1d1d6
+    const BORDER_COLOR_DARK: u32 = 0x003C_3838; // #38383c
 
     #[link(name = "dwmapi")]
     extern "system" {

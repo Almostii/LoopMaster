@@ -28,8 +28,8 @@ const STATUS_TEXT: Record<ConnectionStatus, string> = {
 };
 
 const THEME_STORAGE_KEY = "loopmaster-remote-theme";
-const THEME_COLOR_LIGHT = "#eef3f8";
-const THEME_COLOR_DARK = "#090c12";
+const THEME_COLOR_LIGHT = "#f5f5f7";
+const THEME_COLOR_DARK = "#121214";
 const WIDE_MEDIA_QUERY = "(min-width: 860px)";
 
 function readInitialTheme(): Theme {
