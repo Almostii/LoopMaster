@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { useRemoteI18n } from "../lib/i18n";
 import { meterStore } from "../lib/meterStore";
 import { MAX_GAIN_DB, MIN_GAIN_DB, dbToFaderPos, faderPosToDb } from "../lib/protocol";
 import { VolumeOffIcon, VolumeOnIcon } from "./Icons";
@@ -45,6 +46,7 @@ export function VolumeBar({
   ariaLabel,
   onGainChange,
 }: VolumeBarProps) {
+  const { t } = useRemoteI18n();
   const [pos, setPos] = useState(() => dbToFaderPos(gainDb));
   const [isDragging, setIsDragging] = useState(false);
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -286,7 +288,7 @@ export function VolumeBar({
         aria-valuemin={MIN_GAIN_DB}
         aria-valuemax={MAX_GAIN_DB}
         aria-valuenow={Number(db.toFixed(1))}
-        aria-valuetext={db <= -59.5 ? "静音负无穷分贝" : labelText}
+        aria-valuetext={db <= -59.5 ? t("strip.infinityMute") : labelText}
         aria-disabled={disabled || undefined}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}

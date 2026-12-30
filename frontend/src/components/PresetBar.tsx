@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useI18n } from "../i18n";
 import type { PresetSummary } from "../types";
 
 export function CreatePresetDialog({
@@ -12,6 +13,7 @@ export function CreatePresetDialog({
   onClose: () => void;
   onSubmit: (name: string, fromCurrent: boolean, activate: boolean) => void;
 }) {
+  const { t } = useI18n();
   const [name, setName] = useState("");
   const [fromCurrent, setFromCurrent] = useState(defaultFromCurrent);
   const [activate, setActivate] = useState(true);
@@ -38,21 +40,19 @@ export function CreatePresetDialog({
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">新建场景预设</div>
-        <div className="modal-desc">
-          保存独立的音源、输出通道、外部输出、增益与声道映射配置，切换即生效。
-        </div>
+        <div className="modal-title">{t("preset.dialogTitle")}</div>
+        <div className="modal-desc">{t("preset.dialogDesc")}</div>
         <form className="modal-form" onSubmit={handleFormSubmit}>
           <div className="modal-field">
             <label className="modal-label" htmlFor="preset-name-input">
-              预设名称
+              {t("preset.nameLabel")}
             </label>
             <input
               id="preset-name-input"
               type="text"
               autoFocus
               maxLength={48}
-              placeholder="例如：游戏开黑、直播推流、会议办公"
+              placeholder={t("preset.namePlaceholder")}
               value={name}
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
@@ -62,15 +62,15 @@ export function CreatePresetDialog({
           </div>
 
           <div className="modal-field">
-            <span className="modal-label">初始路由内容</span>
-            <div className="preset-mode-seg" role="group" aria-label="初始路由内容">
+            <span className="modal-label">{t("preset.initModeLabel")}</span>
+            <div className="preset-mode-seg" role="group" aria-label={t("preset.initModeLabel")}>
               <button
                 type="button"
                 className={fromCurrent ? "is-active" : ""}
                 aria-pressed={fromCurrent}
                 onClick={() => setFromCurrent(true)}
               >
-                复制当前路由
+                {t("preset.copyCurrent")}
               </button>
               <button
                 type="button"
@@ -78,7 +78,7 @@ export function CreatePresetDialog({
                 aria-pressed={!fromCurrent}
                 onClick={() => setFromCurrent(false)}
               >
-                新建空白预设
+                {t("preset.createBlank")}
               </button>
             </div>
           </div>
@@ -89,15 +89,15 @@ export function CreatePresetDialog({
               checked={activate}
               onChange={(e) => setActivate(e.target.checked)}
             />
-            <span>创建后立即切换到该预设</span>
+            <span>{t("preset.activateAfterCreate")}</span>
           </label>
 
           <div className="modal-actions">
             <button type="button" className="btn-secondary" onClick={onClose}>
-              取消
+              {t("common.cancel")}
             </button>
             <button type="submit" className="btn-primary" disabled={!canSubmit}>
-              创建预设
+              {t("preset.createSubmit")}
             </button>
           </div>
         </form>
@@ -120,11 +120,12 @@ export default function PresetBar({
   onCreate: (name: string, fromCurrent: boolean, activate: boolean) => void;
   onManage: () => void;
 }) {
+  const { t } = useI18n();
   const [createOpen, setCreateOpen] = useState(false);
 
   return (
     <>
-      <div className="preset-bar" role="region" aria-label="场景预设切换">
+      <div className="preset-bar" role="region" aria-label={t("preset.barAria")}>
         <div className="preset-bar-pills">
           {presets.map((preset) => (
             <button
@@ -135,8 +136,12 @@ export default function PresetBar({
               aria-pressed={preset.active}
               title={
                 preset.active
-                  ? `当前使用中：${preset.name}`
-                  : `切换到「${preset.name}」（${preset.source_count} 音源 / ${preset.send_count} 连线）`
+                  ? t("preset.activeTooltip", { name: preset.name })
+                  : t("preset.switchTooltip", {
+                      name: preset.name,
+                      sources: preset.source_count,
+                      sends: preset.send_count,
+                    })
               }
               onClick={() => onSwitch(preset.id)}
             >
@@ -152,17 +157,17 @@ export default function PresetBar({
             className="preset-bar-btn"
             disabled={busy}
             onClick={() => setCreateOpen(true)}
-            title="新建场景预设"
+            title={t("preset.newTitle")}
           >
-            + 新建
+            {t("preset.newBtn")}
           </button>
           <button
             type="button"
             className="preset-bar-btn"
             onClick={onManage}
-            title="打开预设管理页"
+            title={t("preset.manageTitle")}
           >
-            管理
+            {t("preset.manageBtn")}
           </button>
         </div>
       </div>

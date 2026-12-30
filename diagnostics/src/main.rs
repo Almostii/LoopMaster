@@ -213,6 +213,7 @@ fn run_engine_test(capture_id: &str, render_id: &str, seconds: u64, allow_recove
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     run_engine_graph_test(graph, seconds, allow_recovery)
 }
@@ -266,6 +267,7 @@ fn run_process_engine_test(pid: u32, render_id: &str, seconds: u64) -> ! {
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     run_engine_graph_test(graph, seconds, false)
 }
@@ -315,6 +317,7 @@ fn run_loopback_engine_test(loopback_render_id: &str, sink_render_id: &str, seco
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     run_engine_graph_test(graph, seconds, false)
 }
@@ -441,6 +444,7 @@ fn run_update_test(pid: u32, render_id: &str, seconds: u64) -> ! {
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     let mut engine = AudioEngine::new(AudioEngineConfig::new(
         RouteGraphSnapshot::new(make_graph(false)).expect("引擎验收路由图有效"),
@@ -644,6 +648,7 @@ fn run_multi_sink_test(pid: u32, sink_a: &str, sink_b: &str, seconds: u64) -> ! 
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     let snapshot = RouteGraphSnapshot::new(graph).expect("引擎验收路由图有效");
     let mut engine = AudioEngine::new(AudioEngineConfig::new(snapshot)).expect("引擎验收配置有效");
@@ -886,6 +891,7 @@ fn run_capture_render_test(
                 channel_map: Vec::new(),
             },
         ],
+        dsp: Default::default(),
     };
     let mut mixer = MixerPlan::new(&graph, 480, 2, 2).expect("空路由图混音计划有效");
     let mut source_block = vec![0.0f32; 960];

@@ -27,8 +27,9 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
 use loopmaster_app_service::{
-    rebind_graph_endpoints, AppConfig, AppSettings, ConfigError, DeviceCompatibility, DeviceFlow,
-    DeviceModel, DeviceRepository, DeviceStatus, EngineCommand, EngineService, PresetSummary,
+    normalize_language, rebind_graph_endpoints, AppConfig, AppSettings, ConfigError,
+    DeviceCompatibility, DeviceFlow, DeviceModel, DeviceRepository, DeviceStatus, DspNodeTarget,
+    DspProbeTarget, DspTelemetrySnapshot, EngineCommand, EngineService, PresetSummary,
     ProcessRepository, RebindReport, ReboundNodeKind, RouteEdit, RouteEditor, ServiceError,
     ServiceEvent, StateHub,
 };
@@ -327,6 +328,36 @@ fn get_engine_stats(state: tauri::State<'_, Arc<AppState>>) -> EngineStatsBrief 
         None => stopped_status(),
     };
     EngineStatsBrief::from_status(status)
+}
+
+/// 设置或清除当前打开的 DSP 弹窗所观测的实时遥测节点（短锁获取通道后无锁更新）。
+#[tauri::command]
+fn set_dsp_probe(
+    state: tauri::State<'_, Arc<AppState>>,
+    target: Option<DspNodeTarget>,
+    node_id: Option<String>,
+) -> Result<(), ServiceErrorBrief> {
+    let channel = state
+        .engine()
+        .as_ref()
+        .map(EngineService::dsp_probe_channel);
+    if let Some(channel) = channel {
+        let probe = target
+            .zip(node_id)
+            .map(|(target, node_id)| DspProbeTarget { target, node_id });
+        channel.set_target(probe);
+    }
+    Ok(())
+}
+
+/// 轮询最新 DSP 实时遥测快照（短锁克隆通道后在锁外执行 FFT）。
+#[tauri::command]
+fn poll_dsp_telemetry(state: tauri::State<'_, Arc<AppState>>) -> DspTelemetrySnapshot {
+    let channel = state
+        .engine()
+        .as_ref()
+        .map(EngineService::dsp_probe_channel);
+    channel.map(|ch| ch.poll()).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +678,11 @@ fn replace_process_source_with_device(
     source.executable_path = None;
     source.device_name = Some(device_name.to_owned());
     source.display_name = display_name.to_owned();
+    graph.dsp.rename_key(
+        loopmaster_audio_core::DspNodeTarget::Source,
+        old_source_id,
+        new_source_id,
+    );
     for send in &mut graph.sends {
         if let SendSpec::SourceToBus { source_id, .. } = send {
             if source_id.0 == old_source_id {
@@ -678,6 +714,11 @@ fn forward_send_to_engine(
         RouteEditRequest::SetSendGain { id, gain_db } => Some(EngineCommand::SetGain {
             send_id: SendId(id.clone()),
             gain_db: *gain_db,
+        }),
+        RouteEditRequest::SetNodeDsp { target, id, dsp } => Some(EngineCommand::SetNodeDsp {
+            target: *target,
+            node_id: id.clone(),
+            dsp: dsp.clone(),
         }),
         _ => None,
     };
@@ -989,6 +1030,7 @@ fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> AppSettings {
 #[tauri::command]
 fn update_settings(
     theme: Option<String>,
+    language: Option<String>,
     start_on_boot: Option<bool>,
     launch_hidden: Option<bool>,
     app: tauri::AppHandle,
@@ -1002,6 +1044,9 @@ fn update_settings(
         } else {
             "light".into()
         };
+    }
+    if let Some(lang) = language {
+        settings.language = normalize_language(&lang).to_string();
     }
     if let Some(v) = start_on_boot {
         if v != previous.start_on_boot {
@@ -1019,6 +1064,9 @@ fn update_settings(
         return Err(config_error_brief(error));
     }
     state.store_settings(settings.clone());
+    if settings.language != previous.language {
+        tray::update_tray_language(&app, &settings.language);
+    }
     if let Some(window) = app.get_webview_window("main") {
         window_style::apply_window_chrome(&window, settings.theme == "dark");
     }
@@ -1141,7 +1189,7 @@ pub fn run() {
                 }
             }
 
-            let tray_ok = tray::setup_tray(app).is_ok();
+            let tray_ok = tray::setup_tray(app, &settings.language).is_ok();
             if !tray_ok {
                 eprintln!("创建系统托盘失败");
             }
@@ -1211,6 +1259,8 @@ pub fn run() {
             get_route_snapshot,
             get_engine_state,
             get_engine_stats,
+            set_dsp_probe,
+            poll_dsp_telemetry,
             start_engine,
             stop_engine,
             request_reconnect,
@@ -1308,6 +1358,7 @@ mod tests {
                     channel_map: vec![(0, 0)],
                 },
             ],
+            dsp: Default::default(),
         }
     }
 
@@ -1323,6 +1374,35 @@ mod tests {
         assert_eq!(snap.output_channels[0].id, "ch-1");
         assert_eq!(snap.external_outputs.len(), 1);
         assert_eq!(snap.external_outputs[0].endpoint_id, "endpoint-1");
+        assert!(!snap.sources[0].dsp.enabled);
+        assert_eq!(snap.sends.len(), 2);
+    }
+
+    #[test]
+    fn set_node_dsp_maps_to_route_editor_and_snapshot() {
+        let mut cfg = loopmaster_audio_core::NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.hpf.enabled = true;
+        cfg.eq.enabled = true;
+        cfg.eq.bands[2].gain_db = 3.0;
+        let edit = request_to_route_edit(RouteEditRequest::SetNodeDsp {
+            target: loopmaster_audio_core::DspNodeTarget::Source,
+            id: "src-a".into(),
+            dsp: cfg.clone(),
+        })
+        .unwrap();
+        let mut editor = RouteEditor::new(sample_graph());
+        editor.apply(edit).unwrap();
+        let snap = RouteProfileSnapshot::from_graph(editor.draft());
+        assert_eq!(snap.sources[0].dsp, cfg);
+    }
+
+    #[test]
+    fn snapshot_keeps_send_fields() {
+        let graph = sample_graph();
+        let snap = RouteProfileSnapshot::from_graph(&graph);
         assert_eq!(snap.sends.len(), 2);
 
         let s1 = snap.sends.iter().find(|s| s.id == "s1").unwrap();

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { LOCALE_NATIVE_NAME, useI18n, type LanguagePreference } from "../i18n";
 import type { AppSettings } from "../types";
 import { checkLatestRelease, getAppVersion } from "../api";
 
@@ -71,6 +72,7 @@ export default function SettingsView({
   settings: AppSettings;
   onChange: (patch: Partial<AppSettings>) => void;
 }) {
+  const { locale, t } = useI18n();
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,7 +109,11 @@ export default function SettingsView({
         page: release.page,
       });
     } catch (e) {
-      setError(`检查更新失败：${e instanceof Error ? e.message : String(e)}`);
+      setError(
+        t("settings.checkFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
     } finally {
       setChecking(false);
     }
@@ -125,14 +131,14 @@ export default function SettingsView({
         </div>
         <div className="about-name">LoopMaster</div>
         <div className="about-version">v{appVersion || "…"}</div>
-        <div className="about-desc">Windows 音频路由工具</div>
+        <div className="about-desc">{t("settings.aboutDesc")}</div>
         <div className="about-links">
           <button
             type="button"
             className="about-link"
             onClick={() => void openUrl("https://github.com/Almostii/LoopMaster")}
           >
-            GitHub 仓库
+            {t("settings.githubRepo")}
           </button>
           <span className="about-link-sep">·</span>
           <button
@@ -140,7 +146,7 @@ export default function SettingsView({
             className="about-link"
             onClick={() => void openUrl("https://github.com/Almostii/LoopMaster/blob/main/LICENSE")}
           >
-            用户协议
+            {t("settings.license")}
           </button>
         </div>
         <div className="about-copyright">
@@ -149,22 +155,22 @@ export default function SettingsView({
       </div>
 
       <div className="settings-section">
-        <h3 className="settings-section-title">通用</h3>
+        <h3 className="settings-section-title">{t("settings.generalTitle")}</h3>
 
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-label">外观主题</div>
-            <div className="setting-desc">切换应用配色方案</div>
+            <div className="setting-label">{t("settings.themeLabel")}</div>
+            <div className="setting-desc">{t("settings.themeDesc")}</div>
           </div>
           <div className="setting-control">
-            <div className="theme-segmented" role="group" aria-label="外观主题">
+            <div className="theme-segmented" role="group" aria-label={t("settings.themeLabel")}>
               <button
                 type="button"
                 className={settings.theme !== "dark" ? "is-active" : ""}
                 aria-pressed={settings.theme !== "dark"}
                 onClick={() => onChange({ theme: "light" })}
               >
-                浅色
+                {t("settings.themeLight")}
               </button>
               <button
                 type="button"
@@ -172,7 +178,7 @@ export default function SettingsView({
                 aria-pressed={settings.theme === "dark"}
                 onClick={() => onChange({ theme: "dark" })}
               >
-                深色
+                {t("settings.themeDark")}
               </button>
             </div>
           </div>
@@ -180,11 +186,35 @@ export default function SettingsView({
 
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-label">开机自启动</div>
-            <div className="setting-desc">系统启动时自动运行 LoopMaster</div>
+            <div className="setting-label">{t("settings.languageLabel")}</div>
+            <div className="setting-desc">
+              {t("settings.languageDesc", { lang: LOCALE_NATIVE_NAME[locale] })}
+            </div>
           </div>
           <div className="setting-control">
-            <label className="switch" title="开机自启动">
+            <select
+              className="setting-select"
+              aria-label={t("settings.languageLabel")}
+              value={settings.language ?? "auto"}
+              onChange={(e) =>
+                onChange({ language: e.target.value as LanguagePreference })
+              }
+            >
+              <option value="auto">{t("settings.languageAuto")}</option>
+              <option value="zh-CN">简体中文</option>
+              <option value="en">English</option>
+              <option value="ja">日本語</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-label">{t("settings.startOnBoot")}</div>
+            <div className="setting-desc">{t("settings.startOnBootDesc")}</div>
+          </div>
+          <div className="setting-control">
+            <label className="switch" title={t("settings.startOnBoot")}>
               <input
                 type="checkbox"
                 checked={settings.start_on_boot}
@@ -197,11 +227,11 @@ export default function SettingsView({
 
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-label">启动时隐藏主窗口</div>
-            <div className="setting-desc">仅驻留系统托盘，不弹出主窗口</div>
+            <div className="setting-label">{t("settings.launchHidden")}</div>
+            <div className="setting-desc">{t("settings.launchHiddenDesc")}</div>
           </div>
           <div className="setting-control">
-            <label className="switch" title="启动时隐藏主窗口">
+            <label className="switch" title={t("settings.launchHidden")}>
               <input
                 type="checkbox"
                 checked={settings.launch_hidden}
@@ -214,13 +244,16 @@ export default function SettingsView({
       </div>
 
       <div className="settings-section">
-        <h3 className="settings-section-title">更新</h3>
+        <h3 className="settings-section-title">{t("settings.updateTitle")}</h3>
 
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-label">检查更新</div>
+            <div className="setting-label">{t("settings.checkUpdate")}</div>
             <div className="setting-desc">
-              当前版本 {(update?.current ?? appVersion) || "…"}，检查 {UPDATE_REPO} 是否有新版本
+              {t("settings.checkUpdateDesc", {
+                version: (update?.current ?? appVersion) || "…",
+                repo: UPDATE_REPO,
+              })}
             </div>
           </div>
           <div className="setting-control">
@@ -230,7 +263,7 @@ export default function SettingsView({
               disabled={checking}
               onClick={handleCheckUpdate}
             >
-              {checking ? "检查中…" : "检查更新"}
+              {checking ? t("settings.checking") : t("settings.checkUpdate")}
             </button>
           </div>
         </div>
@@ -239,17 +272,24 @@ export default function SettingsView({
           <div className="setting-update-result">
             {update.hasUpdate ? (
               <>
-                <div className="setting-update-new">发现新版本 {update.latest}（当前 {update.current}）</div>
+                <div className="setting-update-new">
+                  {t("settings.newVersion", {
+                    latest: update.latest,
+                    current: update.current,
+                  })}
+                </div>
                 <button
                   type="button"
                   className="btn-secondary btn-download"
                   onClick={() => handleDownload(update.page)}
                 >
-                  去下载
+                  {t("settings.download")}
                 </button>
               </>
             ) : (
-              <div className="setting-update-ok">已是最新版本（{update.current}）</div>
+              <div className="setting-update-ok">
+                {t("settings.upToDate", { current: update.current })}
+              </div>
             )}
           </div>
         )}

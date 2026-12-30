@@ -4,7 +4,11 @@
 //! 增益换算和通道边界校验；实时 [`MixerPlan::process`] 只使用调用方提供的切片与
 //! 计划内预分配的 Bus 缓冲，不分配内存、不加锁、不等待。
 
-use crate::{RouteGraph, RouteGraphError, SendId, SendSpec};
+use crate::{
+    tap_bypassed_block, BusId, DspNodeTarget, DspProbeProducer, DspProbeSlot, DspProbeTarget,
+    NodeDspProcessor, RouteGraph, RouteGraphError, SendId, SendSpec, SinkId, SourceId,
+    INTERNAL_SAMPLE_RATE,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
@@ -88,8 +92,16 @@ pub struct MixerPlan {
     source_count: usize,
     bus_count: usize,
     sink_count: usize,
+    source_ids: Vec<SourceId>,
+    bus_ids: Vec<BusId>,
+    sink_ids: Vec<SinkId>,
     source_sends: Vec<CompiledSend>,
     bus_sends: Vec<CompiledSend>,
+    source_dsp: Vec<NodeDspProcessor>,
+    bus_dsp: Vec<NodeDspProcessor>,
+    sink_dsp: Vec<NodeDspProcessor>,
+    /// 预分配音源 DSP 临时缓冲（仅对启用 DSP 的 source 拷贝处理，避免原地改写调用方切片）。
+    source_scratch: Vec<f32>,
     bus_blocks: Vec<f32>,
     /// 每条 send 在最近一次 `process` 后输出的逐通道（L/R）峰值幅度（0.0~1.0）。
     /// 顺序为 `source_sends` 全体后接 `bus_sends` 全体，与 `send_ids` 一一对应。
@@ -111,6 +123,18 @@ impl MixerPlan {
         source_channels: usize,
         sink_channels: usize,
     ) -> Result<Self, MixerError> {
+        Self::new_preserving_dsp(graph, block_frames, source_channels, sink_channels, None)
+    }
+
+    /// 编译新的混音计划，并尽量迁移旧计划中同 ID 节点的 DSP 运行时状态，
+    /// 确保运行中拖拽 EQ/门限/压缩参数时不断声、不爆音、不重新分配 RNNoise 状态机。
+    pub fn new_preserving_dsp(
+        graph: &RouteGraph,
+        block_frames: usize,
+        source_channels: usize,
+        sink_channels: usize,
+        mut previous: Option<&mut MixerPlan>,
+    ) -> Result<Self, MixerError> {
         if block_frames == 0 {
             return Err(MixerError::ZeroBlockFrames);
         }
@@ -122,7 +146,7 @@ impl MixerPlan {
         }
 
         let bus_channels = source_channels.max(sink_channels);
-        block_frames
+        let source_block_samples = block_frames
             .checked_mul(source_channels)
             .ok_or(MixerError::BlockSampleCountOverflow)?;
         let bus_block_samples = block_frames
@@ -130,6 +154,11 @@ impl MixerPlan {
             .ok_or(MixerError::BlockSampleCountOverflow)?;
         block_frames
             .checked_mul(sink_channels)
+            .ok_or(MixerError::BlockSampleCountOverflow)?;
+        let source_scratch_total = graph
+            .sources
+            .len()
+            .checked_mul(source_block_samples)
             .ok_or(MixerError::BlockSampleCountOverflow)?;
         let bus_block_total = graph
             .buses
@@ -223,6 +252,78 @@ impl MixerPlan {
             send_rms.push((send.id.clone(), [0.0f32; 2]));
         }
 
+        let sr = INTERNAL_SAMPLE_RATE as f64;
+        let source_ids: Vec<SourceId> = graph.sources.iter().map(|s| s.id.clone()).collect();
+        let bus_ids: Vec<BusId> = graph.buses.iter().map(|b| b.id.clone()).collect();
+        let sink_ids: Vec<SinkId> = graph.sinks.iter().map(|s| s.id.clone()).collect();
+
+        let source_dsp = graph
+            .sources
+            .iter()
+            .map(|s| {
+                let cfg = graph
+                    .dsp
+                    .get(DspNodeTarget::Source, &s.id.0)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(prev) = previous.as_deref_mut() {
+                    if let Some(idx) = prev.source_ids.iter().position(|id| id == &s.id) {
+                        let mut proc = std::mem::replace(
+                            &mut prev.source_dsp[idx],
+                            NodeDspProcessor::new(Default::default(), sr),
+                        );
+                        proc.update_config(cfg);
+                        return proc;
+                    }
+                }
+                NodeDspProcessor::new(cfg, sr)
+            })
+            .collect();
+        let bus_dsp = graph
+            .buses
+            .iter()
+            .map(|b| {
+                let cfg = graph
+                    .dsp
+                    .get(DspNodeTarget::Bus, &b.id.0)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(prev) = previous.as_deref_mut() {
+                    if let Some(idx) = prev.bus_ids.iter().position(|id| id == &b.id) {
+                        let mut proc = std::mem::replace(
+                            &mut prev.bus_dsp[idx],
+                            NodeDspProcessor::new(Default::default(), sr),
+                        );
+                        proc.update_config(cfg);
+                        return proc;
+                    }
+                }
+                NodeDspProcessor::new(cfg, sr)
+            })
+            .collect();
+        let sink_dsp = graph
+            .sinks
+            .iter()
+            .map(|s| {
+                let cfg = graph
+                    .dsp
+                    .get(DspNodeTarget::Sink, &s.id.0)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(prev) = previous.as_deref_mut() {
+                    if let Some(idx) = prev.sink_ids.iter().position(|id| id == &s.id) {
+                        let mut proc = std::mem::replace(
+                            &mut prev.sink_dsp[idx],
+                            NodeDspProcessor::new(Default::default(), sr),
+                        );
+                        proc.update_config(cfg);
+                        return proc;
+                    }
+                }
+                NodeDspProcessor::new(cfg, sr)
+            })
+            .collect();
+
         Ok(Self {
             block_frames,
             source_channels,
@@ -231,8 +332,15 @@ impl MixerPlan {
             source_count: graph.sources.len(),
             bus_count: graph.buses.len(),
             sink_count: graph.sinks.len(),
+            source_ids,
+            bus_ids,
+            sink_ids,
             source_sends,
             bus_sends,
+            source_dsp,
+            bus_dsp,
+            sink_dsp,
+            source_scratch: vec![0.0; source_scratch_total],
             bus_blocks: vec![0.0; bus_block_total],
             send_peaks,
             send_rms,
@@ -291,6 +399,27 @@ impl MixerPlan {
         self.bus_blocks.get(start..start + bus_block_samples)
     }
 
+    /// 解析遥测探针目标在当前混音计划中的数组索引槽位。
+    pub fn resolve_probe_slot(&self, target: &DspProbeTarget) -> Option<DspProbeSlot> {
+        match target.target {
+            DspNodeTarget::Source => self
+                .source_ids
+                .iter()
+                .position(|id| id.0 == target.node_id)
+                .map(DspProbeSlot::Source),
+            DspNodeTarget::Bus => self
+                .bus_ids
+                .iter()
+                .position(|id| id.0 == target.node_id)
+                .map(DspProbeSlot::Bus),
+            DspNodeTarget::Sink => self
+                .sink_ids
+                .iter()
+                .position(|id| id.0 == target.node_id)
+                .map(DspProbeSlot::Sink),
+        }
+    }
+
     /// 将 source block 经内部 Bus 混音到 sink block。
     ///
     /// source 可短于固定 block 长度，缺少的尾帧按静音处理；sink 必须提供完整
@@ -299,6 +428,16 @@ impl MixerPlan {
         &mut self,
         source_blocks: &[&[f32]],
         sink_blocks: &mut [&mut [f32]],
+    ) -> Result<(), MixerError> {
+        self.process_with_probe(source_blocks, sink_blocks, None)
+    }
+
+    /// 将 source block 经内部 Bus 混音到 sink block，并在命中 `probe` 槽位时记录单节点实时遥测。
+    pub fn process_with_probe(
+        &mut self,
+        source_blocks: &[&[f32]],
+        sink_blocks: &mut [&mut [f32]],
+        mut probe: Option<(DspProbeSlot, &mut DspProbeProducer)>,
     ) -> Result<(), MixerError> {
         if source_blocks.len() != self.source_count {
             return Err(MixerError::SourceCountMismatch {
@@ -346,6 +485,35 @@ impl MixerPlan {
             sink.fill(0.0);
         }
 
+        // 1) 音源级 DSP：仅对开启 DSP 的音源拷贝至预分配 scratch 并原地处理；
+        //    关闭 DSP 的音源直接零拷贝读取调用方切片（命中探针时只读采样）。
+        for (index, dsp) in self.source_dsp.iter_mut().enumerate() {
+            let probe_hit =
+                matches!(probe.as_ref(), Some((DspProbeSlot::Source(i), _)) if *i == index);
+            if !dsp.is_active() {
+                if probe_hit {
+                    if let Some((_, producer)) = probe.as_mut() {
+                        tap_bypassed_block(source_blocks[index], self.source_channels, producer);
+                    }
+                }
+                continue;
+            }
+            let offset = index * source_block_samples;
+            let dst = &mut self.source_scratch[offset..offset + source_block_samples];
+            let src = source_blocks[index];
+            dst[..src.len()].copy_from_slice(src);
+            if src.len() < source_block_samples {
+                dst[src.len()..].fill(0.0);
+            }
+            if probe_hit {
+                if let Some((_, producer)) = probe.as_mut() {
+                    dsp.process_interleaved_with_probe(dst, self.source_channels, producer);
+                }
+            } else {
+                dsp.process_interleaved(dst, self.source_channels);
+            }
+        }
+
         let bus_block_samples = self.block_frames * self.bus_channels;
         // 统计每条 send 的逐通道（L/R）峰值与 RMS，静音/禁用的 send 记为 0。
         // 顺序与 `send_peaks` 初始化一致：先 source_sends 后 bus_sends。
@@ -357,7 +525,12 @@ impl MixerPlan {
                 meter_index += 1;
                 continue;
             }
-            let source = source_blocks[send.input_index];
+            let source = if self.source_dsp[send.input_index].is_active() {
+                let offset = send.input_index * source_block_samples;
+                &self.source_scratch[offset..offset + source_block_samples]
+            } else {
+                source_blocks[send.input_index]
+            };
             let bus_offset = send.output_index * bus_block_samples;
             let bus = &mut self.bus_blocks[bus_offset..bus_offset + bus_block_samples];
             let (peaks, rms) =
@@ -366,6 +539,31 @@ impl MixerPlan {
             self.send_rms[meter_index].1 = rms;
             meter_index += 1;
         }
+
+        // 2) 输出通道（Bus）级 DSP：在 bus→sink 混音和监听抽头读取前原地生效，
+        //    确保物理输出与无线监听均听到一致的总线处理结果。
+        for (bus_index, dsp) in self.bus_dsp.iter_mut().enumerate() {
+            let probe_hit =
+                matches!(probe.as_ref(), Some((DspProbeSlot::Bus(i), _)) if *i == bus_index);
+            let bus_offset = bus_index * bus_block_samples;
+            let bus = &mut self.bus_blocks[bus_offset..bus_offset + bus_block_samples];
+            if !dsp.is_active() {
+                if probe_hit {
+                    if let Some((_, producer)) = probe.as_mut() {
+                        tap_bypassed_block(bus, self.bus_channels, producer);
+                    }
+                }
+                continue;
+            }
+            if probe_hit {
+                if let Some((_, producer)) = probe.as_mut() {
+                    dsp.process_interleaved_with_probe(bus, self.bus_channels, producer);
+                }
+            } else {
+                dsp.process_interleaved(bus, self.bus_channels);
+            }
+        }
+
         for send in &self.bus_sends {
             if send.muted || !send.enabled {
                 self.send_peaks[meter_index].1 = [0.0f32; 2];
@@ -380,6 +578,31 @@ impl MixerPlan {
             self.send_peaks[meter_index].1 = peaks;
             self.send_rms[meter_index].1 = rms;
             meter_index += 1;
+        }
+
+        // 3) 外部输出（Sink）级 DSP：原地作用于各独立输出缓冲，互不污染。
+        for (sink_index, dsp) in self.sink_dsp.iter_mut().enumerate() {
+            let probe_hit =
+                matches!(probe.as_ref(), Some((DspProbeSlot::Sink(i), _)) if *i == sink_index);
+            if !dsp.is_active() {
+                if probe_hit {
+                    if let Some((_, producer)) = probe.as_mut() {
+                        tap_bypassed_block(sink_blocks[sink_index], self.sink_channels, producer);
+                    }
+                }
+                continue;
+            }
+            if probe_hit {
+                if let Some((_, producer)) = probe.as_mut() {
+                    dsp.process_interleaved_with_probe(
+                        sink_blocks[sink_index],
+                        self.sink_channels,
+                        producer,
+                    );
+                }
+            } else {
+                dsp.process_interleaved(sink_blocks[sink_index], self.sink_channels);
+            }
         }
         Ok(())
     }
@@ -579,6 +802,7 @@ mod tests {
             buses: buses.iter().map(|id| bus(id)).collect(),
             sinks: sinks.iter().map(|id| sink(id)).collect(),
             sends,
+            dsp: Default::default(),
         }
     }
     fn process(plan: &mut MixerPlan, sources: &[Vec<f32>]) -> Vec<Vec<f32>> {
@@ -855,5 +1079,113 @@ mod tests {
             process(&mut plan, &[vec![4.0], vec![1.0, 1.0]]),
             vec![vec![5.0, 1.0]]
         );
+    }
+
+    #[test]
+    fn node_dsp_runs_on_source_bus_and_sink_and_preserves_state() {
+        use crate::dsp_config::NodeDspConfig;
+        let mut g = graph(
+            &["src"],
+            &["mix"],
+            &["a", "b"],
+            vec![
+                source_send("s-m", "src", "mix"),
+                bus_send("m-a", "mix", "a"),
+                bus_send("m-b", "mix", "b"),
+            ],
+        );
+
+        let mut sink_dsp = NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        sink_dsp.compressor.enabled = true;
+        sink_dsp.compressor.ratio = 1.0;
+        sink_dsp.compressor.makeup_db = 6.0;
+        sink_dsp.compressor.limiter_enabled = false;
+        g.dsp.set(DspNodeTarget::Sink, "a", sink_dsp);
+
+        let mut bus_dsp = NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        bus_dsp.compressor.enabled = true;
+        bus_dsp.compressor.ratio = 1.0;
+        bus_dsp.compressor.makeup_db = -6.0;
+        bus_dsp.compressor.limiter_enabled = false;
+        g.dsp.set(DspNodeTarget::Bus, "mix", bus_dsp);
+
+        let mut src_dsp = NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        src_dsp.hpf.enabled = true;
+        src_dsp.hpf.freq_hz = 120.0;
+        g.dsp.set(DspNodeTarget::Source, "src", src_dsp.clone());
+
+        let mut plan = MixerPlan::new(&g, 4, 2, 2).unwrap();
+        let input = vec![0.5_f32; 8];
+        let out = process(&mut plan, &[input]);
+        // bus_block 应包含 bus DSP 后的信号（< 0.5）；sink a 有 +6dB 补偿，显著大于 sink b。
+        assert!(out[0][3].abs() > out[1][3].abs() * 1.8);
+        assert!(plan.bus_block(0).unwrap()[3].abs() < 0.35);
+
+        // 热更新仅调整 HPF 频率：通过 new_preserving_dsp 保留原有运行时状态。
+        let mut g2 = g.clone();
+        src_dsp.hpf.freq_hz = 140.0;
+        g2.dsp.set(DspNodeTarget::Source, "src", src_dsp);
+        let mut next = MixerPlan::new_preserving_dsp(&g2, 4, 2, 2, Some(&mut plan)).unwrap();
+        assert_eq!(next.source_dsp[0].config().hpf.freq_hz, 140.0);
+        let out2 = process(&mut next, &[vec![0.5_f32; 8]]);
+        assert!(out2[0].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn process_with_probe_taps_bypassed_source_bus_and_sink() {
+        use crate::dsp_probe::DspProbeChannel;
+
+        let g = graph(
+            &["src"],
+            &["mix"],
+            &["out"],
+            vec![
+                source_send("s-m", "src", "mix"),
+                bus_send("m-o", "mix", "out"),
+            ],
+        );
+        let mut plan = MixerPlan::new(&g, 480, 2, 2).unwrap();
+        let channel = DspProbeChannel::new();
+        channel.set_mixer_running(true);
+        let mut producer = channel.take_producer().unwrap();
+
+        let src_data: Vec<f32> = (0..480 * 2)
+            .map(|i| ((i / 2) as f32 * 0.13).sin() * 0.4)
+            .collect();
+        let source_refs = [src_data.as_slice()];
+
+        for (target, node_id) in [
+            (DspNodeTarget::Source, "src"),
+            (DspNodeTarget::Bus, "mix"),
+            (DspNodeTarget::Sink, "out"),
+        ] {
+            let probe_target = DspProbeTarget {
+                target,
+                node_id: node_id.into(),
+            };
+            channel.set_target(Some(probe_target.clone()));
+            channel.set_target_matched(true);
+            let slot = plan.resolve_probe_slot(&probe_target).unwrap();
+            let mut sink_buf = vec![0.0_f32; 480 * 2];
+            let mut sink_refs = [sink_buf.as_mut_slice()];
+            plan.process_with_probe(&source_refs, &mut sink_refs, Some((slot, &mut producer)))
+                .unwrap();
+            let snap = channel.poll();
+            assert!(snap.active);
+            assert_eq!(snap.frames.len(), 1);
+            assert!(snap.frames[0].pre_denoise_peak > 0.3);
+            assert!(snap.spectrum_pre_db.iter().any(|&db| db > -60.0));
+        }
+
+        channel.return_producer(producer);
     }
 }

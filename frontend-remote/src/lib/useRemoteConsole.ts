@@ -9,7 +9,10 @@ import {
   type RemoteState,
 } from "./protocol";
 
-/** 连接状态（方案 3 §6 网络状态机的浏览器端投影）。 */
+import {
+  getActiveRemoteLocale,
+  remoteTranslate,
+} from "./i18n";
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 /** 心跳判定：超过该时长未收到任何消息即认为连接失效并强制重连。 */
@@ -173,13 +176,19 @@ export function useRemoteConsole(): RemoteConsole {
   const signal = useCallback((action: string, data: unknown): Promise<AckMessage> => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject({ code: "disconnected", message: "控制连接未就绪" });
+      return Promise.reject({
+        code: "disconnected",
+        message: remoteTranslate(getActiveRemoteLocale(), "err.wsNotReady"),
+      });
     }
     const seq = ++seqRef.current;
     return new Promise<AckMessage>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         pendingRef.current.delete(seq);
-        reject({ code: "timeout", message: `信令 ${action} 超时` });
+        reject({
+          code: "timeout",
+          message: remoteTranslate(getActiveRemoteLocale(), "err.signalTimeout", { action }),
+        });
       }, SIGNAL_TIMEOUT_MS);
       pendingRef.current.set(seq, { resolve, reject, timer });
       ws.send(controlMessage(seq, action, data));
@@ -338,7 +347,9 @@ export function useRemoteConsole(): RemoteConsole {
             zeroPacketTicks += 1;
             if (zeroPacketTicks >= 8 && pc.connectionState !== "connected") {
               setMonitorError(
-                `UDP 音频未连通（ICE: ${pc.iceConnectionState}），请确认同网段与防火墙 WebRTC UDP 放行`,
+                remoteTranslate(getActiveRemoteLocale(), "err.udpFailed", {
+                  ice: pc.iceConnectionState,
+                }),
               );
               setMonStatus("failed");
             }
@@ -441,7 +452,9 @@ export function useRemoteConsole(): RemoteConsole {
         pc.onconnectionstatechange = () => {
           if (isStale()) return;
           if (pc.connectionState === "failed") {
-            setMonitorError("音频链路连接失败（检查防火墙对 UDP 的放行）");
+            setMonitorError(
+              remoteTranslate(getActiveRemoteLocale(), "err.linkFailed"),
+            );
             setMonStatus("failed");
           }
         };
@@ -528,7 +541,9 @@ export function useRemoteConsole(): RemoteConsole {
         if (code === "permission_required") {
           setMonStatus("permission_required");
         } else {
-          setMonitorError(message ?? "监听失败");
+          setMonitorError(
+            message ?? remoteTranslate(getActiveRemoteLocale(), "err.monitorFailed"),
+          );
           setMonStatus("failed");
         }
       }
@@ -836,7 +851,9 @@ export function useRemoteConsole(): RemoteConsole {
       }
       const target = busId ?? availableBuses[0] ?? null;
       if (!target) {
-        setMonitorError("无可监听的输出通道（引擎未运行）");
+        setMonitorError(
+          remoteTranslate(getActiveRemoteLocale(), "err.noBus"),
+        );
         setMonStatus("failed");
         return;
       }

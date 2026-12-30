@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
+import { formatRelativeTime, useI18n } from "../i18n";
 import { pickDefaultLanIp } from "../lib";
 import type { NetworkNodeBrief, NodeIdentityBrief } from "../types";
 import {
@@ -32,16 +33,6 @@ const emptyIdentity: NodeIdentityBrief = {
 
 /** VBAN 默认端口（与后端 VBAN_SERVICE_PORT 一致），仅用于状态展示。 */
 const vbanPortLabel = "6980";
-
-/** 把 Unix 秒格式化为相对中文时间（用于「最后活跃」展示）。 */
-function formatRelative(unix: number): string {
-  if (!Number.isFinite(unix) || unix <= 0) return "从未活跃";
-  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - unix));
-  if (diffSec < 60) return "刚刚活跃";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前活跃`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前活跃`;
-  return `${Math.floor(diffSec / 86400)} 天前活跃`;
-}
 
 /** 把配对剩余秒数格式化为 `M:SS` 显示。 */
 function formatCountdown(secs: number): string {
@@ -77,12 +68,13 @@ function shortId(nodeId: string): string {
 }
 
 /** 节点主地址：`IP:port` 短格式。 */
-function primaryAddress(node: NetworkNodeBrief): string {
-  return node.addresses[0] ? `${node.addresses[0]}:${node.port}` : "无地址";
+function primaryAddress(node: NetworkNodeBrief, emptyLabel: string): string {
+  return node.addresses[0] ? `${node.addresses[0]}:${node.port}` : emptyLabel;
 }
 
 /** 网络设备查看页：展示本机身份与局域网发现的 VBAN 节点。 */
 export default function DeviceView() {
+  const { locale, t } = useI18n();
   const [identity, setIdentity] = useState<NodeIdentityBrief>(emptyIdentity);
   const [nodes, setNodes] = useState<NetworkNodeBrief[]>([]);
   const [loading, setLoading] = useState(true);
@@ -266,7 +258,7 @@ export default function DeviceView() {
       })
       .catch((e: unknown) => {
         if (cancelled) return;
-        setPairingError(e instanceof Error ? e.message : "读取配对状态失败。");
+        setPairingError(e instanceof Error ? e.message : t("device.errReadPairing"));
       });
     return () => {
       cancelled = true;
@@ -286,7 +278,7 @@ export default function DeviceView() {
         setPairing(null);
       }
     } catch (e) {
-      setPairingError(e instanceof Error ? e.message : "切换配对模式失败。");
+      setPairingError(e instanceof Error ? e.message : t("device.errTogglePairing"));
     } finally {
       setPairingBusy(false);
     }
@@ -299,7 +291,7 @@ export default function DeviceView() {
     try {
       setPairing(await startPairing());
     } catch (e) {
-      setPairingError(e instanceof Error ? e.message : "开启配对窗口失败。");
+      setPairingError(e instanceof Error ? e.message : t("device.errStartPairing"));
     } finally {
       setPairingBusy(false);
     }
@@ -321,19 +313,19 @@ export default function DeviceView() {
       await forgetDevice(deviceId);
       setDevices((prev) => prev.filter((device) => device.id !== deviceId));
     } catch (e) {
-      setPairingError(e instanceof Error ? e.message : "忘记设备失败。");
+      setPairingError(e instanceof Error ? e.message : t("device.errForgetDevice"));
     }
   }
 
   async function handleResetAll() {
-    if (!window.confirm("确定重置全部局域网信任？所有已配对设备都需重新扫码配对。")) {
+    if (!window.confirm(t("device.resetAllConfirm"))) {
       return;
     }
     try {
       await resetTrust();
       setDevices([]);
     } catch (e) {
-      setPairingError(e instanceof Error ? e.message : "重置信任失败。");
+      setPairingError(e instanceof Error ? e.message : t("device.errResetTrust"));
     }
   }
 
@@ -371,7 +363,7 @@ export default function DeviceView() {
       const message =
         e instanceof Error
           ? e.message
-          : "防火墙未放行。需要放行 VBAN（UDP 6980）、Web 控制台（TCP）与监听媒体（WebRTC UDP）。";
+          : t("device.fwFallbackMsg");
       setFirewall({
         port_available: true,
         rule_exists: false,
@@ -406,7 +398,7 @@ export default function DeviceView() {
       }
       setFirewall(await enableNetworkFirewall());
     } catch (e) {
-      const message = e instanceof Error ? e.message : "放行失败，请查看提示手动执行。";
+      const message = e instanceof Error ? e.message : t("device.fwFailedMsg");
       setFirewallError(message);
       setFirewall((prev) =>
         prev
@@ -466,17 +458,17 @@ export default function DeviceView() {
       {/* 本机身份卡 */}
       <section className="device-local-card">
         <div className="device-local-head">
-          <span className="device-local-badge">本机</span>
+          <span className="device-local-badge">{t("device.localBadge")}</span>
           <span className="device-local-name">{identity.device_name || "LoopMaster-PC"}</span>
           <span
             className={`device-local-status ${
               identity.network_enabled ? "online" : "offline"
             }`}
           >
-            {identity.network_enabled ? "网络功能已开启" : "网络功能未开启"}
+            {identity.network_enabled ? t("device.networkOn") : t("device.networkOff")}
           </span>
           <div className="device-local-switch">
-            <label className="switch" title="网络功能开关">
+            <label className="switch" title={t("device.networkToggleTitle")}>
               <input
                 type="checkbox"
                 checked={identity.network_enabled}
@@ -489,16 +481,16 @@ export default function DeviceView() {
         </div>
         <div className="device-local-meta">
           <div className="device-meta-item">
-            <span className="device-meta-label">节点 ID</span>
+            <span className="device-meta-label">{t("device.nodeIdLabel")}</span>
             <span
               className="device-meta-value device-mono device-meta-truncate"
               title={identity.node_id || undefined}
             >
-              {identity.node_id || "（尚未生成）"}
+              {identity.node_id || t("device.nodeIdPending")}
             </span>
           </div>
           <div className="device-meta-item">
-            <span className="device-meta-label">访问地址</span>
+            <span className="device-meta-label">{t("device.accessUrlLabel")}</span>
             <span className="device-meta-value device-mono device-url-row">
               {directConsoleUrl ? (
                 <>
@@ -508,20 +500,20 @@ export default function DeviceView() {
                     className="device-copy-btn"
                     onClick={() => void handleCopyUrl(directConsoleUrl)}
                   >
-                    {copied ? "已复制" : "复制"}
+                    {copied ? t("common.copied") : t("common.copy")}
                   </button>
                 </>
               ) : (
-                "未开启"
+                t("device.notEnabled")
               )}
             </span>
           </div>
           {/* 本机 IP：多网卡时支持点选切换访问地址与二维码使用的网段 */}
           <div className="device-meta-item">
-            <span className="device-meta-label">本机 IP</span>
+            <span className="device-meta-label">{t("device.localIpLabel")}</span>
             <div className="device-meta-value device-mono device-meta-wrap">
               {identity.addresses && identity.addresses.length > 1 ? (
-                <div className="device-ip-chips" title="点击切换二维码与访问地址使用的网卡 IP">
+                <div className="device-ip-chips" title={t("device.ipChipTitle")}>
                   {identity.addresses.map((addr) => (
                     <button
                       key={addr}
@@ -536,7 +528,7 @@ export default function DeviceView() {
               ) : identity.addresses && identity.addresses.length === 1 ? (
                 identity.addresses[0]
               ) : (
-                "（未获取到局域网地址）"
+                t("device.noLanAddr")
               )}
             </div>
           </div>
@@ -544,14 +536,14 @@ export default function DeviceView() {
             <div className="device-pair-toggle">
               <div className="device-pair-row">
                 <div className="device-pair-copy">
-                  <span className="device-pair-toggle-label">要求配对才能访问控制台</span>
+                  <span className="device-pair-toggle-label">{t("device.requirePairing")}</span>
                   <span className="device-pair-toggle-hint">
                     {requirePairing
-                      ? "开启后，设备需扫码或输入 PIN 配对后才能控制。"
-                      : "关闭（默认）：局域网内设备扫码或打开上方地址即可直接使用，无需配对或安装证书。"}
+                      ? t("device.requirePairingOnHint")
+                      : t("device.requirePairingOffHint")}
                   </span>
                 </div>
-                <label className="switch" title="要求配对才能访问控制台">
+                <label className="switch" title={t("device.requirePairing")}>
                   <input
                     type="checkbox"
                     checked={requirePairing}
@@ -572,7 +564,7 @@ export default function DeviceView() {
                 }`}
               >
                 VBAN UDP {vbanPortLabel}{" "}
-                {firewall.vban_rule_exists ? "已放行" : "未放行"}
+                {firewall.vban_rule_exists ? t("device.fwAllowed") : t("device.fwBlocked")}
               </span>
               <span
                 className={`device-firewall-badge ${
@@ -580,7 +572,7 @@ export default function DeviceView() {
                 }`}
               >
                 Web TCP {identity.web_port > 0 ? identity.web_port : "—"}{" "}
-                {firewall.web_rule_exists ? "已放行" : "未放行"}
+                {firewall.web_rule_exists ? t("device.fwAllowed") : t("device.fwBlocked")}
               </span>
               <span
                 className={`device-firewall-badge ${
@@ -588,7 +580,7 @@ export default function DeviceView() {
                 }`}
               >
                 WebRTC UDP{" "}
-                {firewall.webrtc_rule_exists ? "已放行" : "未放行"}
+                {firewall.webrtc_rule_exists ? t("device.fwAllowed") : t("device.fwBlocked")}
               </span>
               {!firewall.rule_exists && (
                 <button
@@ -597,7 +589,7 @@ export default function DeviceView() {
                   onClick={() => void handleRetryFirewall()}
                   disabled={firewallToggling}
                 >
-                  {firewallToggling ? "放行中…" : "重新放行"}
+                  {firewallToggling ? t("device.fwRetrying") : t("device.fwRetry")}
                 </button>
               )}
             </div>
@@ -615,10 +607,8 @@ export default function DeviceView() {
         <section className="device-trust-card">
           <div className="device-trust-head">
             <div className="device-trust-titles">
-              <div className="device-trust-title">手机扫码直连控制台</div>
-              <div className="device-trust-subtitle">
-                同局域网浏览器扫码即可远程调音与无线监听，无需安装 CA 证书或配对
-              </div>
+              <div className="device-trust-title">{t("device.directQrTitle")}</div>
+              <div className="device-trust-subtitle">{t("device.directQrSubtitle")}</div>
             </div>
           </div>
           <div className="pairing-box direct-qr-box">
@@ -633,16 +623,15 @@ export default function DeviceView() {
                   className="device-copy-btn"
                   onClick={() => void handleCopyUrl(directConsoleUrl)}
                 >
-                  {copied ? "已复制" : "复制地址"}
+                  {copied ? t("common.copied") : t("device.copyAddress")}
                 </button>
               </div>
-              <div className="device-trust-desc">
-                支持远程音量推子、静音/开关控制与 WebRTC 实时无线监听。
-              </div>
+              <div className="device-trust-desc">{t("device.directQrDesc")}</div>
               {identity.addresses && identity.addresses.length > 1 && (
                 <div className="device-trust-desc">
-                  检测到多个本机 IP，若手机无法打开，请在上方「本机 IP」点选与手机同网段的地址（如{" "}
-                  <code className="device-inline-code">192.168.x.x</code>）。
+                  {t("device.multiIpHintPrefix")}
+                  <code className="device-inline-code">192.168.x.x</code>
+                  {t("device.multiIpHintSuffix")}
                 </div>
               )}
             </div>
@@ -655,10 +644,8 @@ export default function DeviceView() {
         <section className="device-trust-card">
           <div className="device-trust-head">
             <div className="device-trust-titles">
-              <div className="device-trust-title">信任的设备与配对</div>
-              <div className="device-trust-subtitle">
-                为局域网设备签发访问凭证，未配对的设备将被拒绝访问
-              </div>
+              <div className="device-trust-title">{t("device.trustTitle")}</div>
+              <div className="device-trust-subtitle">{t("device.trustSubtitle")}</div>
             </div>
             <button
               type="button"
@@ -666,7 +653,7 @@ export default function DeviceView() {
               onClick={() => void handleAddDevice()}
               disabled={pairingBusy}
             >
-              {pairing && pairingRemaining > 0 ? "重新生成" : "添加设备"}
+              {pairing && pairingRemaining > 0 ? t("device.regenerate") : t("device.addDevice")}
             </button>
           </div>
           {pairingError && <div className="device-trust-desc">{pairingError}</div>}
@@ -677,39 +664,35 @@ export default function DeviceView() {
               </div>
               <div className="pairing-meta">
                 <div className="pairing-pin-row">
-                  <span className="pairing-pin-label">备用 PIN</span>
+                  <span className="pairing-pin-label">{t("device.backupPin")}</span>
                   <b className="pairing-pin-value">{pairing.pin}</b>
                   <span
                     className={`pairing-countdown ${
                       pairingRemaining <= 30 ? "warn" : ""
                     }`}
                   >
-                    {formatCountdown(pairingRemaining)} 后过期
+                    {t("device.expiresIn", { time: formatCountdown(pairingRemaining) })}
                   </span>
                 </div>
                 <div className="pairing-url">{pairingUrl}</div>
-                <div className="device-trust-desc">
-                  手机扫描二维码，用浏览器打开并按提示完成首次配对；如无法扫码，手动打开上面的链接再输入 PIN 也可完成配对。
-                </div>
+                <div className="device-trust-desc">{t("device.pairingDesc")}</div>
                 <button
                   type="button"
                   className="device-trust-action"
                   onClick={() => void handleClosePairing()}
                 >
-                  关闭配对窗口
+                  {t("device.closePairing")}
                 </button>
               </div>
             </div>
           )}
           <div className="device-trust-list">
             <div className="device-trust-list-head">
-              <span>已配对设备</span>
+              <span>{t("device.pairedList")}</span>
               <span className="device-trust-list-count">{devices.length}</span>
             </div>
             {devices.length === 0 ? (
-              <div className="device-trust-empty">
-                尚无已配对设备。点击右上方「添加设备」开启配对窗口，让手机/平板扫码。
-              </div>
+              <div className="device-trust-empty">{t("device.pairedEmpty")}</div>
             ) : (
               devices.map((device) => (
                 <div key={device.id} className="device-row">
@@ -719,7 +702,7 @@ export default function DeviceView() {
                       <span className="device-row-perm">{device.permission}</span>
                       <span className="device-row-dot">·</span>
                       <span className="device-row-time">
-                        {formatRelative(device.last_seen_unix)}
+                        {formatRelativeTime(locale, device.last_seen_unix, "device")}
                       </span>
                     </div>
                   </div>
@@ -727,9 +710,9 @@ export default function DeviceView() {
                     type="button"
                     className="device-row-forget"
                     onClick={() => void handleForgetDevice(device.id)}
-                    title="撤销该设备的访问凭证并立即关闭其连接"
+                    title={t("device.forgetTitle")}
                   >
-                    忘记
+                    {t("device.forget")}
                   </button>
                 </div>
               ))
@@ -742,7 +725,7 @@ export default function DeviceView() {
                 className="device-trust-reset"
                 onClick={() => void handleResetAll()}
               >
-                重置全部局域网信任
+                {t("device.resetAllTrust")}
               </button>
             </div>
           )}
@@ -752,25 +735,27 @@ export default function DeviceView() {
       {/* 局域网节点列表（排除本机自身） */}
       <section className="device-nodes-section">
         <div className="device-nodes-head">
-          <h3 className="device-nodes-title">局域网电脑</h3>
-          <span className="device-nodes-count">{displayNodes.length} 台在线</span>
+          <h3 className="device-nodes-title">{t("device.lanNodesTitle")}</h3>
+          <span className="device-nodes-count">
+            {t("device.lanNodesCount", { count: displayNodes.length })}
+          </span>
         </div>
 
         {!identity.network_enabled ? (
           <div className="device-empty">
-            网络功能未开启。
+            {t("device.lanOfflineLine1")}
             <br />
-            请打开上方开关以发现局域网中的其他电脑。
+            {t("device.lanOfflineLine2")}
           </div>
         ) : loading ? (
-          <div className="device-empty">正在扫描局域网…</div>
+          <div className="device-empty">{t("device.scanning")}</div>
         ) : error ? (
           <div className="device-error">{error}</div>
         ) : displayNodes.length === 0 ? (
           <div className="device-empty">
-            未发现其他 LoopMaster 设备。
+            {t("device.lanEmptyLine1")}
             <br />
-            请确认其他电脑已开启 LoopMaster 的网络功能。
+            {t("device.lanEmptyLine2")}
           </div>
         ) : (
           <ul className="device-node-list">
@@ -778,7 +763,13 @@ export default function DeviceView() {
               <li
                 key={node.node_id}
                 className="device-node-card"
-                title={`节点 ID：${node.node_id}\n地址：${node.addresses.join(", ") || "—"}\n音频：${node.sample_rate} Hz · ${node.channels} 声道\n能力：${node.caps || "—"}`}
+                title={t("device.nodeTooltip", {
+                  id: node.node_id,
+                  addrs: node.addresses.join(", ") || "—",
+                  rate: node.sample_rate,
+                  ch: node.channels,
+                  caps: node.caps || "—",
+                })}
               >
                 <div className="device-node-icon">
                   <MonitorDeviceIcon />
@@ -787,7 +778,9 @@ export default function DeviceView() {
                   {node.name || shortId(node.node_id)}
                 </div>
                 <div className="device-node-card-id device-mono">{shortId(node.node_id)}</div>
-                <div className="device-node-card-addr device-mono">{primaryAddress(node)}</div>
+                <div className="device-node-card-addr device-mono">
+                  {primaryAddress(node, t("device.noAddress"))}
+                </div>
                 <div className="device-node-card-foot">
                   <span className="device-node-dot" aria-hidden />
                   <span className="device-node-card-audio">

@@ -1,15 +1,7 @@
 import { useState } from "react";
+import { formatRelativeTime, useI18n } from "../i18n";
 import type { PresetSummary } from "../types";
 import { CreatePresetDialog } from "./PresetBar";
-
-function formatPresetTime(unix: number): string {
-  if (!Number.isFinite(unix) || unix <= 0) return "尚未修改";
-  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - unix));
-  if (diffSec < 60) return "刚刚更新";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前更新`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前更新`;
-  return `${Math.floor(diffSec / 86400)} 天前更新`;
-}
 
 /** 场景预设管理页：新建、复制、重命名、切换、删除独立路由预设。 */
 export default function PresetsView({
@@ -29,6 +21,7 @@ export default function PresetsView({
   onRename: (presetId: string, name: string) => void;
   onDelete: (presetId: string) => void;
 }) {
+  const { locale, t } = useI18n();
   const [createOpen, setCreateOpen] = useState(false);
   const [createFromCurrent, setCreateFromCurrent] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -51,10 +44,8 @@ export default function PresetsView({
     <div className="presets-view">
       <section className="presets-head-card">
         <div className="presets-head-copy">
-          <h2 className="presets-title">场景预设</h2>
-          <p className="presets-subtitle">
-            为不同场景（如游戏开黑、直播推流、会议办公）保存独立路由与增益配置；当前激活预设的所有改动自动保存。
-          </p>
+          <h2 className="presets-title">{t("preset.pageTitle")}</h2>
+          <p className="presets-subtitle">{t("preset.pageSubtitle")}</p>
         </div>
         <div className="presets-head-actions">
           <button
@@ -66,7 +57,7 @@ export default function PresetsView({
               setCreateOpen(true);
             }}
           >
-            新建空白预设
+            {t("preset.createBlank")}
           </button>
           <button
             type="button"
@@ -77,7 +68,7 @@ export default function PresetsView({
               setCreateOpen(true);
             }}
           >
-            保存当前为新预设
+            {t("preset.saveCurrentAsNew")}
           </button>
         </div>
       </section>
@@ -110,24 +101,26 @@ export default function PresetsView({
                   ) : (
                     <h3
                       className="preset-card-name"
-                      title="双击重命名"
+                      title={t("common.doubleClickRename")}
                       onDoubleClick={() => startRename(preset)}
                     >
                       {preset.name}
                     </h3>
                   )}
-                  {preset.active && <span className="preset-active-badge">当前使用中</span>}
+                  {preset.active && (
+                    <span className="preset-active-badge">{t("preset.activeBadge")}</span>
+                  )}
                 </div>
                 <div className="preset-card-meta">
-                  <span>{preset.source_count} 音源</span>
+                  <span>{t("preset.metaSources", { count: preset.source_count })}</span>
                   <span className="preset-meta-dot">·</span>
-                  <span>{preset.channel_count} 输出通道</span>
+                  <span>{t("preset.metaChannels", { count: preset.channel_count })}</span>
                   <span className="preset-meta-dot">·</span>
-                  <span>{preset.external_count} 外部输出</span>
+                  <span>{t("preset.metaExternals", { count: preset.external_count })}</span>
                   <span className="preset-meta-dot">·</span>
-                  <span>{preset.send_count} 连线</span>
+                  <span>{t("preset.metaSends", { count: preset.send_count })}</span>
                   <span className="preset-meta-dot">·</span>
-                  <span>{formatPresetTime(preset.updated_at_unix)}</span>
+                  <span>{formatRelativeTime(locale, preset.updated_at_unix, "preset")}</span>
                 </div>
               </div>
 
@@ -139,7 +132,7 @@ export default function PresetsView({
                     disabled={busy}
                     onClick={() => onSwitch(preset.id)}
                   >
-                    切换
+                    {t("preset.switch")}
                   </button>
                 )}
                 <button
@@ -148,7 +141,7 @@ export default function PresetsView({
                   disabled={busy}
                   onClick={() => startRename(preset)}
                 >
-                  重命名
+                  {t("preset.rename")}
                 </button>
                 <button
                   type="button"
@@ -156,24 +149,24 @@ export default function PresetsView({
                   disabled={busy}
                   onClick={() => onDuplicate(preset.id)}
                 >
-                  复制
+                  {t("preset.duplicate")}
                 </button>
                 <button
                   type="button"
                   className="btn-secondary preset-delete-btn"
                   disabled={busy || !canDelete}
-                  title={canDelete ? "删除该预设" : "至少需要保留一个预设"}
+                  title={canDelete ? t("preset.deleteTitle") : t("preset.deleteLastDisabled")}
                   onClick={() => {
                     if (
                       window.confirm(
-                        `确定删除预设「${preset.name}」？此操作不可撤销。`,
+                        t("preset.deleteConfirm", { name: preset.name }),
                       )
                     ) {
                       onDelete(preset.id);
                     }
                   }}
                 >
-                  删除
+                  {t("common.delete")}
                 </button>
               </div>
             </article>

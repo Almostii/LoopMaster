@@ -4,6 +4,7 @@ import {
   detectChannelMapPreset,
   type ChannelMapPreset,
 } from "../lib";
+import { useI18n, type MessageKey } from "../i18n";
 
 /** Loopback 风格红/青胶囊 On-Off 开关 */
 export function LoopToggle({
@@ -146,13 +147,13 @@ export function VuMeter({
 
 const CHANNEL_MAP_PRESETS: Array<{
   key: Exclude<ChannelMapPreset, "custom">;
-  label: string;
-  title: string;
+  labelKey: MessageKey;
+  titleKey: MessageKey;
 }> = [
-  { key: "stereo", label: "立体声", title: "默认直通：左→左、右→右" },
-  { key: "left_mono", label: "左→双声道", title: "左声道复制到左右双声道（单声道麦克风常用）" },
-  { key: "right_mono", label: "右→双声道", title: "右声道复制到左右双声道" },
-  { key: "swap", label: "交换 L/R", title: "左右声道互换" },
+  { key: "stereo", labelKey: "channelMap.stereo", titleKey: "channelMap.stereoTitle" },
+  { key: "left_mono", labelKey: "channelMap.leftMono", titleKey: "channelMap.leftMonoTitle" },
+  { key: "right_mono", labelKey: "channelMap.rightMono", titleKey: "channelMap.rightMonoTitle" },
+  { key: "swap", labelKey: "channelMap.swap", titleKey: "channelMap.swapTitle" },
 ];
 
 /**
@@ -168,14 +169,15 @@ export function ChannelMapEditor({
   channelMap: [number, number][];
   onChange: (next: [number, number][]) => void;
 }) {
+  const { t } = useI18n();
   const active = detectChannelMapPreset(channelMap);
 
   return (
     <div className="channel-map-editor">
       <div className="channel-map-head">
-        <span>声道映射</span>
+        <span>{t("channelMap.title")}</span>
         {active === "custom" && (
-          <span className="channel-map-custom-tag">自定义</span>
+          <span className="channel-map-custom-tag">{t("channelMap.custom")}</span>
         )}
       </div>
       <div className="channel-map-presets">
@@ -184,14 +186,14 @@ export function ChannelMapEditor({
             key={preset.key}
             type="button"
             className={`channel-map-pill ${active === preset.key ? "active" : ""}`}
-            title={preset.title}
+            title={t(preset.titleKey)}
             onClick={(e) => {
               e.stopPropagation();
               if (active === preset.key) return;
               onChange(CHANNEL_MAP_PRESET_PAIRS[preset.key]);
             }}
           >
-            {preset.label}
+            {t(preset.labelKey)}
           </button>
         ))}
       </div>
