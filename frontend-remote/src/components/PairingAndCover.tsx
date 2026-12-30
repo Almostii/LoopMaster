@@ -1,21 +1,26 @@
 import { useState } from "react";
 
+import { LanguageSwitchPill, useRemoteI18n } from "../lib/i18n";
 import type { ConnectionStatus } from "../lib/useRemoteConsole";
 import { MoonIcon, RefreshIcon, SunIcon, WifiOffIcon } from "./Icons";
 
 export type Theme = "light" | "dark";
 
 function CornerThemeButton({ theme, onToggle }: { theme: Theme; onToggle: () => void }) {
+  const { t } = useRemoteI18n();
   return (
-    <button
-      type="button"
-      className="icon-button shell-theme-toggle"
-      onClick={onToggle}
-      aria-label={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
-      title={theme === "light" ? "切换到深色主题" : "切换到浅色主题"}
-    >
-      {theme === "light" ? <MoonIcon /> : <SunIcon />}
-    </button>
+    <div className="shell-corner-actions">
+      <LanguageSwitchPill />
+      <button
+        type="button"
+        className="icon-button"
+        onClick={onToggle}
+        aria-label={theme === "light" ? t("theme.toDark") : t("theme.toLight")}
+        title={theme === "light" ? t("theme.toDark") : t("theme.toLight")}
+      >
+        {theme === "light" ? <MoonIcon /> : <SunIcon />}
+      </button>
+    </div>
   );
 }
 
@@ -31,6 +36,7 @@ export function PairingPanel({
   onToggleTheme: () => void;
   onDone: () => void;
 }) {
+  const { t } = useRemoteI18n();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +47,9 @@ export function PairingPanel({
     setBusy(true);
     setError(null);
     try {
-      const body: Record<string, string> = { client_name: name.trim() || "我的设备" };
+      const body: Record<string, string> = {
+        client_name: name.trim() || t("pair.defaultDevice"),
+      };
       if (pairing.secret) body.secret = pairing.secret;
       if (pairing.pin) body.pin = pairing.pin;
       const response = await fetch("/api/auth/pair", {
@@ -51,11 +59,13 @@ export function PairingPanel({
       });
       if (!response.ok) {
         const detail = await response.json().catch(() => null);
-        throw new Error(detail?.message ?? `配对失败（HTTP ${response.status}）`);
+        throw new Error(
+          detail?.message ?? t("pair.failedHttp", { status: response.status }),
+        );
       }
       onDone();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "配对失败，请重试。");
+      setError(e instanceof Error ? e.message : t("pair.failed"));
     } finally {
       setBusy(false);
     }
@@ -67,23 +77,23 @@ export function PairingPanel({
       <form className="shell-card" onSubmit={(e) => void doPair(e)}>
         <img src="/loopmaster-logo.svg" alt="LoopMaster" className="cover-logo" />
         <div className="shell-brand">
-          <h1>配对 LoopMaster</h1>
+          <h1>{t("pair.heading")}</h1>
           <span className="brand-sub">Remote</span>
         </div>
-        <p className="shell-hint">输入此设备名称，完成后将自动保存局域网连接凭证。</p>
+        <p className="shell-hint">{t("pair.hint")}</p>
         <label className="field-label" htmlFor="pair-device-name">
-          设备名称
+          {t("pair.deviceLabel")}
         </label>
         <input
           id="pair-device-name"
           className="pair-name"
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder="例如：我的手机 / iPad"
+          placeholder={t("pair.devicePlaceholder")}
           autoFocus
         />
         <button type="submit" className="primary-button pair-button" disabled={busy}>
-          {busy ? "配对中…" : "完成配对"}
+          {busy ? t("pair.submitting") : t("pair.submit")}
         </button>
         {error && (
           <p className="pair-error" role="alert">
@@ -109,19 +119,20 @@ export function CoverScreen({
   onToggleTheme: () => void;
   onReconnect: () => void;
 }) {
+  const { t } = useRemoteI18n();
   const title = revoked
-    ? "设备凭证已吊销"
+    ? t("cover.revokedTitle")
     : status === "connecting"
-      ? "正在连接宿主…"
+      ? t("cover.connectingTitle")
       : status === "reconnecting"
-        ? "连接已中断，正在重连…"
-        : "无法连接宿主";
+        ? t("cover.reconnectingTitle")
+        : t("cover.disconnectedTitle");
 
   const hint = revoked
-    ? "桌面端已移除该设备的访问权限。请在 LoopMaster 桌面端重新打开配对二维码并扫码授权。"
+    ? t("cover.revokedHint")
     : status === "connecting"
-      ? "请稍候；若长时间无响应，请确认宿主已开启网络功能且与当前设备处于同一局域网。"
-      : "请确认宿主已开启网络功能、当前设备与宿主在同一局域网，并访问宿主的局域网地址。";
+      ? t("cover.connectingHint")
+      : t("cover.offlineHint");
 
   const dotClass = revoked ? "revoked" : status;
 
@@ -150,7 +161,7 @@ export function CoverScreen({
             onClick={() => window.location.reload()}
           >
             <RefreshIcon className="button-icon" />
-            <span>刷新重试</span>
+            <span>{t("cover.reloadRetry")}</span>
           </button>
         ) : (
           (status === "reconnecting" || status === "disconnected") && (
@@ -160,7 +171,7 @@ export function CoverScreen({
               onClick={onReconnect}
             >
               <RefreshIcon className="button-icon" />
-              <span>立即重连</span>
+              <span>{t("cover.reconnectNow")}</span>
             </button>
           )
         )}

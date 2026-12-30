@@ -1,3 +1,4 @@
+import { translate, type Locale } from "./i18n";
 import type { DeviceBrief } from "./types";
 
 export type DeviceSourceKind = "device_capture" | "device_loopback";
@@ -12,8 +13,21 @@ export function isDeviceSelectable(device: DeviceBrief): boolean {
   return device.status === "active" && device.compatibility === expectedCompatibility;
 }
 
-export function deviceAvailabilityLabel(device: DeviceBrief): string {
-  if (device.status !== "active") return device.status;
-  if (device.compatibility === "unsupported") return "不兼容";
-  return "可用";
+export function deviceAvailabilityLabel(
+  device: DeviceBrief,
+  locale: Locale = "zh-CN",
+): string {
+  if (device.status !== "active") {
+    const key =
+      device.status === "unavailable"
+        ? "deviceStatus.unavailable"
+        : device.status === "unsupported"
+          ? "deviceStatus.unsupported"
+          : "deviceStatus.error";
+    return translate(locale, key);
+  }
+  if (device.compatibility === "unsupported") {
+    return translate(locale, "common.incompatible");
+  }
+  return translate(locale, "common.available");
 }

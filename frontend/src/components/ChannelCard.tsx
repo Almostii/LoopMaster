@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { useI18n } from "../i18n";
+import { dspActiveStagesSummary, isDspActive } from "../lib/dspMath";
 import type { ChannelBrief } from "../types";
 import { VuMeter } from "./ui";
 
@@ -13,6 +15,7 @@ export default function ChannelCard({
   isSelected,
   onRemove,
   onRename,
+  onOpenDsp,
   onSelect,
 }: {
   channel: ChannelBrief;
@@ -21,10 +24,13 @@ export default function ChannelCard({
   isSelected: boolean;
   onRemove: (channelId: string) => void;
   onRename: (channelId: string, name: string) => void;
+  onOpenDsp: () => void;
   onSelect: () => void;
 }) {
+  const { locale, t } = useI18n();
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(channel.display_name);
+  const dspActive = isDspActive(channel.dsp);
 
   function commitName() {
     const next = nameDraft.trim();
@@ -66,7 +72,7 @@ export default function ChannelCard({
             ) : (
               <span
                 className="node-title"
-                title="双击重命名"
+                title={t("common.doubleClickRename")}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   setNameDraft(channel.display_name);
@@ -77,25 +83,39 @@ export default function ChannelCard({
               </span>
             )}
           </div>
-          <button
-            className="btn-remove-icon"
-            title="移除输出通道"
-            onClick={(e) => {
-              e.stopPropagation();
-              onRemove(channel.id);
-            }}
-          >
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
+          <div className="node-top-actions">
+            <button
+              type="button"
+              className={`node-dsp-btn ${dspActive ? "is-active" : ""}`}
+              title={dspActiveStagesSummary(channel.dsp, locale)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenDsp();
+              }}
             >
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
+              {dspActive && <span className="dsp-dot" />}
+              <span>FX</span>
+            </button>
+            <button
+              className="btn-remove-icon"
+              title={t("card.removeChannel")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove(channel.id);
+              }}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+            </button>
+          </div>
         </div>
 
         <div className="node-content-padding">
@@ -105,7 +125,7 @@ export default function ChannelCard({
               data-socket-id={`${channel.id}-in`}
               data-node-type="output"
               data-node-id={channel.id}
-              title="输入插孔"
+              title={t("card.socketIn")}
               onClick={stopProp}
             />
             <div className="node-channels-list">
@@ -127,7 +147,7 @@ export default function ChannelCard({
               data-socket-id={`${channel.id}-out`}
               data-node-type="output"
               data-node-id={channel.id}
-              title="输出插孔"
+              title={t("card.socketOut")}
               onClick={stopProp}
             />
           </div>

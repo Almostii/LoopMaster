@@ -8,7 +8,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use loopmaster_audio_core::{EndpointId, RouteGraph, RouteGraphSnapshot, SendId, SendSpec};
+use loopmaster_audio_core::{
+    DspNodeTarget, DspProbeChannel, DspProbeTarget, DspTelemetrySnapshot, EndpointId,
+    NodeDspConfig, RouteGraph, RouteGraphSnapshot, SendId, SendSpec,
+};
 use loopmaster_audio_windows::{
     AudioEngine, AudioEngineConfig, AudioEngineState, AudioEngineStats, AudioEngineStatus,
     MonitorTapHandles, NetworkIoHandles,
@@ -24,6 +27,8 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct EngineServiceInner {
     engine: Mutex<AudioEngine>,
+    /// 单节点 DSP 实时遥测共享通道（独立于 `engine` 锁，避免 30 Hz 轮询阻塞启停/热更新）。
+    dsp_probe: Arc<DspProbeChannel>,
     /// 最近一次成功提交的路由快照（send 级热更新的基准）。
     graph: Mutex<RouteGraphSnapshot>,
     subscribers: Mutex<Vec<mpsc::Sender<ServiceEvent>>>,
@@ -44,8 +49,10 @@ impl EngineService {
         let snapshot = RouteGraphSnapshot::new(graph)?;
         let config = AudioEngineConfig::new(snapshot.clone());
         let engine = AudioEngine::new(config)?;
+        let dsp_probe = engine.dsp_probe_channel();
         let inner = Arc::new(EngineServiceInner {
             engine: Mutex::new(engine),
+            dsp_probe,
             graph: Mutex::new(snapshot),
             subscribers: Mutex::new(Vec::new()),
             faulted_endpoints: Mutex::new(Vec::new()),
@@ -62,6 +69,21 @@ impl EngineService {
     /// 当前状态 + 统计（线程安全快照）。
     pub fn status(&self) -> AudioEngineStatus {
         self.inner.engine.lock().expect("引擎锁未中毒").status()
+    }
+
+    /// 获取共享的 DSP 实时遥测通道句柄（无锁争用）。
+    pub fn dsp_probe_channel(&self) -> Arc<DspProbeChannel> {
+        Arc::clone(&self.inner.dsp_probe)
+    }
+
+    /// 设置或清除当前 DSP 实时遥测目标节点（绕开引擎互斥锁）。
+    pub fn set_dsp_probe(&self, target: Option<DspProbeTarget>) {
+        self.inner.dsp_probe.set_target(target);
+    }
+
+    /// 轮询最新 DSP 实时遥测快照（绕开引擎互斥锁）。
+    pub fn poll_dsp_telemetry(&self) -> DspTelemetrySnapshot {
+        self.inner.dsp_probe.poll()
     }
 
     /// 取最近一次启动 session 的网络桥接句柄（若有）。
@@ -125,6 +147,11 @@ impl EngineService {
                     | SendSpec::BusToSink { enabled: value, .. } => *value = enabled,
                 })?
             }
+            EngineCommand::SetNodeDsp {
+                target,
+                node_id,
+                dsp,
+            } => self.update_node_dsp(target, node_id, dsp)?,
         }
         Ok(())
     }
@@ -229,6 +256,35 @@ impl EngineService {
                 reason: format!("send 不存在: {}", send_id.0),
             })?;
         update(send);
+        let snapshot = RouteGraphSnapshot::new(next_graph)?;
+        self.inner
+            .engine
+            .lock()
+            .expect("引擎锁未中毒")
+            .update_graph(snapshot.clone())?;
+        *graph_guard = snapshot;
+        Ok(())
+    }
+
+    /// 对运行中引擎的单个节点 DSP 配置做热更新（保留内部滤波器/包络/RNNoise 状态）。
+    fn update_node_dsp(
+        &self,
+        target: DspNodeTarget,
+        node_id: String,
+        dsp: NodeDspConfig,
+    ) -> Result<(), ServiceError> {
+        let state = self.status().state;
+        if state != AudioEngineState::Running {
+            return Err(ServiceError::Rejected {
+                reason: format!(
+                    "引擎当前处于 {}，DSP 热更新仅对运行中的引擎生效",
+                    state.as_str()
+                ),
+            });
+        }
+        let mut graph_guard = self.inner.graph.lock().expect("路由锁未中毒");
+        let mut next_graph = graph_guard.graph().clone();
+        next_graph.dsp.set(target, &node_id, dsp);
         let snapshot = RouteGraphSnapshot::new(next_graph)?;
         self.inner
             .engine
@@ -437,6 +493,7 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         }
     }
 

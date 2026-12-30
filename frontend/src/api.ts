@@ -3,9 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   DeviceBrief,
+  DspNodeTarget,
+  DspTelemetrySnapshot,
   EngineStateBrief,
   EngineStatsEvent,
   NetworkNodeBrief,
+  NodeDspConfig,
   NodeIdentityBrief,
   NodeRemovedEvent,
   NodeResolvedEvent,
@@ -26,6 +29,7 @@ const emptyRoute: RouteProfileSnapshot = {
 
 const emptySettings: AppSettings = {
   theme: "light",
+  language: "auto",
   start_on_boot: false,
   launch_hidden: false,
 };
@@ -357,6 +361,8 @@ export interface RouteEditRequest {
   muted?: boolean;
   gain_db?: number;
   channel_map?: [number, number][];
+  target?: DspNodeTarget;
+  dsp?: NodeDspConfig;
   old_source_id?: string;
   new_source_id?: string;
 }
@@ -364,6 +370,31 @@ export interface RouteEditRequest {
 export function applyRouteEdit(request: RouteEditRequest): Promise<void> {
   if (!isTauriRuntime) return Promise.reject(unavailableInBrowser());
   return invoke("apply_route_edit", { request });
+}
+
+const emptyDspTelemetry: DspTelemetrySnapshot = {
+  active: false,
+  spectrum_pre_db: [],
+  spectrum_post_db: [],
+  frames: [],
+};
+
+/** 锁定或清除当前 DSP 弹窗观测的单节点实时遥测探针。 */
+export function setDspProbe(
+  target: DspNodeTarget | null,
+  nodeId?: string,
+): Promise<void> {
+  if (!isTauriRuntime) return Promise.resolve();
+  return invoke("set_dsp_probe", {
+    target,
+    nodeId: target ? nodeId ?? null : null,
+  });
+}
+
+/** 轮询当前 DSP 弹窗观测节点的最新频谱与标量遥测帧。 */
+export function pollDspTelemetry(): Promise<DspTelemetrySnapshot> {
+  if (!isTauriRuntime) return Promise.resolve(emptyDspTelemetry);
+  return invoke<DspTelemetrySnapshot>("poll_dsp_telemetry");
 }
 
 // ---------- 配置持久化 ----------
@@ -397,12 +428,14 @@ export function getSettings(): Promise<AppSettings> {
  */
 export function updateSettings(patch: {
   theme?: string;
+  language?: string;
   start_on_boot?: boolean;
   launch_hidden?: boolean;
 }): Promise<AppSettings> {
   if (!isTauriRuntime) return Promise.resolve(emptySettings);
   return invoke<AppSettings>("update_settings", {
     theme: patch.theme,
+    language: patch.language,
     startOnBoot: patch.start_on_boot,
     launchHidden: patch.launch_hidden,
   });

@@ -56,6 +56,7 @@ mod tests {
                 device_name: None,
             }],
             sends: Vec::new(),
+            dsp: Default::default(),
         };
         let snapshot = RouteGraphSnapshot::new(graph).unwrap();
         let clone = snapshot.clone();

@@ -1,22 +1,6 @@
-import type { MonitorStatus } from "../lib/protocol";
+import { useRemoteI18n, type RemoteMessageKey } from "../lib/i18n";
 import type { MonitorApi } from "../lib/useRemoteConsole";
 import { ChevronDownIcon, HeadphonesIcon } from "./Icons";
-
-const MONITOR_BUTTON_TEXT: Record<MonitorStatus, string> = {
-  idle: "开始监听",
-  connecting: "连接中…",
-  playing: "监听中",
-  degraded: "信号波动",
-  reconnecting: "重连中…",
-  permission_required: "需配对",
-  failed: "重试监听",
-};
-
-function engineLabel(status: string): string {
-  if (status === "running") return "运行中";
-  if (status === "stopped") return "已停止";
-  return status || "未知";
-}
 
 export interface MonitorDockProps {
   monitor: MonitorApi;
@@ -37,12 +21,21 @@ export function MonitorDock({
   busName,
   offline,
 }: MonitorDockProps) {
+  const { t } = useRemoteI18n();
   const showDiag =
     monitor.status !== "idle" &&
     (monitor.status !== "playing" || monitor.paused || monitor.diag.packets === 0);
 
   const buttonStateClass = monitor.paused ? "paused" : monitor.status;
-  const buttonText = monitor.paused ? "点按播放" : MONITOR_BUTTON_TEXT[monitor.status];
+  const buttonText = monitor.paused
+    ? t("monitor.tapToPlay")
+    : t(`monitor.${monitor.status}` as RemoteMessageKey);
+  const engineLabel =
+    engineStatus === "running"
+      ? t("monitor.engineRunning")
+      : engineStatus === "stopped"
+        ? t("monitor.engineStopped")
+        : engineStatus || t("monitor.engineUnknown");
   const busLocked = monitor.status !== "idle" && monitor.status !== "failed";
   const currentBus = selectedBus || monitor.availableBuses[0] || "";
 
@@ -67,15 +60,21 @@ export function MonitorDock({
           {monitor.status === "failed" && monitor.error ? (
             <span>{monitor.error}</span>
           ) : monitor.status === "permission_required" ? (
-            <span>当前设备未获监听权限或需重新配对。</span>
+            <span>{t("monitor.permHint")}</span>
           ) : (
             <span className="monitor-diag-mono">
-              链路 {monitor.diag.connState} / ICE {monitor.diag.iceState} · 已收{" "}
-              {monitor.diag.packets} 包
-              {monitor.diag.audioLevel != null
-                ? ` · 电平 ${Math.round(monitor.diag.audioLevel * 100)}%`
-                : ""}
-              {monitor.paused ? " · 浏览器已暂停，请点按播放" : ""}
+              {t("monitor.diag", {
+                conn: monitor.diag.connState,
+                ice: monitor.diag.iceState,
+                packets: monitor.diag.packets,
+                level:
+                  monitor.diag.audioLevel != null
+                    ? t("monitor.diagLevel", {
+                        pct: Math.round(monitor.diag.audioLevel * 100),
+                      })
+                    : "",
+                paused: monitor.paused ? t("monitor.diagPaused") : "",
+              })}
             </span>
           )}
         </div>
@@ -98,7 +97,7 @@ export function MonitorDock({
                     value={currentBus}
                     onChange={(e) => onSelectBus(e.target.value)}
                     disabled={busLocked || offline}
-                    aria-label="选择无线监听通道"
+                    aria-label={t("monitor.selectBusAria")}
                   >
                     {monitor.availableBuses.map((busId) => (
                       <option key={busId} value={busId}>
@@ -118,7 +117,7 @@ export function MonitorDock({
               disabled={offline && !monitor.paused && monitor.status === "idle"}
               title={
                 monitor.status === "playing" || monitor.status === "degraded"
-                  ? `已收 ${monitor.packets} 包，点击停止监听`
+                  ? t("monitor.stopTitle", { packets: monitor.packets })
                   : undefined
               }
               onClick={handleToggle}
@@ -131,10 +130,14 @@ export function MonitorDock({
           <div className="monitor-dock-idle">
             <span className="monitor-idle-dot" aria-hidden="true" />
             <span>
-              引擎{engineLabel(engineStatus)} · {sampleRate} Hz ·{" "}
-              {engineStatus === "stopped"
-                ? "启动桌面端引擎后可开启无线监听"
-                : "暂无可监听的输出通道"}
+              {t("monitor.idleStatus", {
+                status: engineLabel,
+                rate: sampleRate,
+                hint:
+                  engineStatus === "stopped"
+                    ? t("monitor.idleHintStopped")
+                    : t("monitor.idleHintNoBus"),
+              })}
             </span>
           </div>
         )}

@@ -9,7 +9,8 @@ use crate::{
     WindowsAudioError,
 };
 use loopmaster_audio_core::{
-    AudioFifo, AudioFifoConsumer, AudioFifoProducer, FixedOutputResampler, MixerPlan,
+    AudioFifo, AudioFifoConsumer, AudioFifoProducer, DspProbeChannel, DspProbeProducer,
+    DspProbeSlot, DspProbeTarget, DspTelemetrySnapshot, FixedOutputResampler, MixerPlan,
     RouteGraphSnapshot, SinkId, SinkKind, SourceId, SourceKind, SourceSpec, DEFAULT_BLOCK_FRAMES,
     INTERNAL_CHANNELS,
 };
@@ -467,6 +468,8 @@ pub struct AudioEngine {
     network_handles_rx: Mutex<Option<mpsc::Receiver<NetworkIoHandles>>>,
     /// 监听抽头句柄接收端（supervisor 每次创建 session 时发送）。
     monitor_tap_handles_rx: Mutex<Option<mpsc::Receiver<MonitorTapHandles>>>,
+    /// 单节点 DSP 实时遥测探针共享通道（不争抢引擎互斥锁）。
+    dsp_probe: Arc<DspProbeChannel>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -504,6 +507,7 @@ impl AudioEngine {
             graph_tx: Arc::new(Mutex::new(None)),
             network_handles_rx: Mutex::new(None),
             monitor_tap_handles_rx: Mutex::new(None),
+            dsp_probe: Arc::new(DspProbeChannel::new()),
             workers: Vec::new(),
         })
     }
@@ -532,6 +536,7 @@ impl AudioEngine {
             .monitor_tap_handles_rx
             .lock()
             .expect("监听抽头句柄锁未中毒") = Some(monitor_tap_handles_rx);
+        let dsp_probe = Arc::clone(&self.dsp_probe);
         let supervisor = thread::Builder::new()
             .name("loopmaster-audio-supervisor".into())
             .spawn(move || {
@@ -546,6 +551,7 @@ impl AudioEngine {
                     graph_tx,
                     network_handles_tx,
                     monitor_tap_handles_tx,
+                    dsp_probe,
                 );
             })
             .expect("创建音频 supervisor 失败");
@@ -611,6 +617,21 @@ impl AudioEngine {
             Some(rx) => rx.try_recv().ok(),
             None => None,
         }
+    }
+
+    /// 获取共享的 DSP 实时遥测通道句柄（供服务层绕开引擎互斥锁轮询）。
+    pub fn dsp_probe_channel(&self) -> Arc<DspProbeChannel> {
+        Arc::clone(&self.dsp_probe)
+    }
+
+    /// 设置或清除当前 DSP 实时遥测目标节点。
+    pub fn set_dsp_probe(&self, target: Option<DspProbeTarget>) {
+        self.dsp_probe.set_target(target);
+    }
+
+    /// 轮询最新 DSP 实时遥测快照。
+    pub fn poll_dsp_telemetry(&self) -> DspTelemetrySnapshot {
+        self.dsp_probe.poll()
     }
 
     pub fn update_graph(&mut self, graph: RouteGraphSnapshot) -> Result<(), AudioEngineError> {
@@ -867,6 +888,7 @@ fn supervisor_worker(
     graph_tx_slot: Arc<Mutex<Option<mpsc::Sender<RouteGraphSnapshot>>>>,
     network_handles_tx: mpsc::Sender<NetworkIoHandles>,
     monitor_tap_handles_tx: mpsc::Sender<MonitorTapHandles>,
+    dsp_probe: Arc<DspProbeChannel>,
 ) {
     let mut consecutive_attempts: usize = 0;
     loop {
@@ -980,6 +1002,7 @@ fn supervisor_worker(
             mixer_consumers,
             mixer_producers,
             monitor_taps,
+            Arc::clone(&dsp_probe),
         ));
         for (sink, consumer) in graph.graph().sinks.iter().cloned().zip(render_consumers) {
             if sink.kind == SinkKind::Vban {
@@ -1087,6 +1110,7 @@ fn spawn_mixer_worker(
     consumers: Vec<loopmaster_audio_core::AudioFifoConsumer>,
     producers: Vec<loopmaster_audio_core::AudioFifoProducer>,
     monitor_taps: Vec<MonitorTapEndpoint>,
+    dsp_probe: Arc<DspProbeChannel>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("loopmaster-mixer".into())
@@ -1102,6 +1126,7 @@ fn spawn_mixer_worker(
                 consumers,
                 producers,
                 monitor_taps,
+                dsp_probe,
             );
         })
         .expect("创建 mixer worker 失败")
@@ -1464,6 +1489,29 @@ fn push_silence(
     written_samples / INTERNAL_CHANNELS
 }
 
+struct ProbeProducerGuard {
+    channel: Arc<DspProbeChannel>,
+    producer: Option<DspProbeProducer>,
+}
+
+impl ProbeProducerGuard {
+    fn new(channel: Arc<DspProbeChannel>) -> Self {
+        channel.set_mixer_running(true);
+        let producer = channel.take_producer();
+        Self { channel, producer }
+    }
+}
+
+impl Drop for ProbeProducerGuard {
+    fn drop(&mut self) {
+        self.channel.set_target_matched(false);
+        self.channel.set_mixer_running(false);
+        if let Some(producer) = self.producer.take() {
+            self.channel.return_producer(producer);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mixer_worker(
     graph: RouteGraphSnapshot,
@@ -1476,7 +1524,12 @@ fn mixer_worker(
     mut consumers: Vec<loopmaster_audio_core::AudioFifoConsumer>,
     mut producers: Vec<loopmaster_audio_core::AudioFifoProducer>,
     monitor_taps: Vec<MonitorTapEndpoint>,
+    dsp_probe: Arc<DspProbeChannel>,
 ) -> Result<(), ()> {
+    let mut probe_guard = ProbeProducerGuard::new(dsp_probe);
+    let mut local_probe_gen: u64 = u64::MAX;
+    let mut local_probe_target: Option<DspProbeTarget> = None;
+    let mut local_probe_slot: Option<DspProbeSlot> = None;
     let mut plan = MixerPlan::new(
         graph.graph(),
         block_frames,
@@ -1507,11 +1560,12 @@ fn mixer_worker(
     let mut source_starvation_reported = vec![false; consumers.len()];
     while !stop.load(Ordering::Acquire) {
         while let Ok(next) = graph_rx.try_recv() {
-            match MixerPlan::new(
+            match MixerPlan::new_preserving_dsp(
                 next.graph(),
                 block_frames,
                 INTERNAL_CHANNELS,
                 INTERNAL_CHANNELS,
+                Some(&mut plan),
             ) {
                 Ok(next_plan) => {
                     // plan 变更时整体替换原子电平表，天然清除已删除的 send 槽位。
@@ -1522,6 +1576,12 @@ fn mixer_worker(
                         .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next_meters);
                     meter_table = next_meters;
                     plan = next_plan;
+                    local_probe_slot = local_probe_target
+                        .as_ref()
+                        .and_then(|t| plan.resolve_probe_slot(t));
+                    probe_guard
+                        .channel
+                        .set_target_matched(local_probe_slot.is_some());
                     counters.graph_updates.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
@@ -1585,7 +1645,27 @@ fn mixer_worker(
         let source_refs: Vec<&[f32]> = source_blocks.iter().map(Vec::as_slice).collect();
         let mut sink_refs: Vec<&mut [f32]> =
             sink_blocks.iter_mut().map(Vec::as_mut_slice).collect();
-        if let Err(e) = plan.process(&source_refs, &mut sink_refs) {
+        let current_gen = probe_guard.channel.generation();
+        if current_gen != local_probe_gen {
+            let (gen, next_target) = probe_guard.channel.current_target();
+            local_probe_gen = gen;
+            local_probe_slot = next_target
+                .as_ref()
+                .and_then(|t| plan.resolve_probe_slot(t));
+            probe_guard
+                .channel
+                .set_target_matched(local_probe_slot.is_some());
+            local_probe_target = next_target;
+        }
+        let probe_arg = if probe_guard.channel.is_active() {
+            match (local_probe_slot, probe_guard.producer.as_mut()) {
+                (Some(slot), Some(producer)) => Some((slot, producer)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Err(e) = plan.process_with_probe(&source_refs, &mut sink_refs, probe_arg) {
             fail(&state, &stop, &error, e.to_string());
             return Err(());
         }
@@ -1807,6 +1887,7 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         };
         AudioEngineConfig::new(RouteGraphSnapshot::new(graph).unwrap())
     }
@@ -1825,6 +1906,7 @@ mod tests {
             buses: Vec::new(),
             sinks: Vec::new(),
             sends: Vec::new(),
+            dsp: Default::default(),
         };
         assert!(matches!(
             AudioEngine::new(AudioEngineConfig::new(
@@ -1878,6 +1960,7 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         })
         .unwrap();
         assert!(AudioEngine::new(process_config).is_ok());
@@ -1927,6 +2010,7 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         })
         .unwrap();
         assert!(matches!(
@@ -1981,10 +2065,24 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         };
         let mut next = previous.clone();
         next.sources[0].process_id = Some(5678);
         assert!(topology_changed(&previous, &next));
+
+        let mut dsp_only = previous.clone();
+        let mut cfg = loopmaster_audio_core::NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.hpf.enabled = true;
+        dsp_only.dsp.set(
+            loopmaster_audio_core::DspNodeTarget::Source,
+            "source-0",
+            cfg,
+        );
+        assert!(!topology_changed(&previous, &dsp_only));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useI18n } from "../i18n";
 
 export default function Column({
   title,
@@ -16,6 +17,7 @@ export default function Column({
   addNode?: ReactNode;
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   return (
     <div className="topology-col">
       <div className="col-header">
@@ -28,7 +30,7 @@ export default function Column({
         ) : onAdd ? (
           <button
             className="btn-add-node"
-            title={addTitle ?? "添加"}
+            title={addTitle ?? t("common.add")}
             onClick={(e) => {
               e.stopPropagation();
               onAdd();

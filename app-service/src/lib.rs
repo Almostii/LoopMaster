@@ -24,12 +24,17 @@ pub mod web_server;
 
 pub use command::EngineCommand;
 pub use config::{
-    now_unix_secs, AppConfig, ConfigError, NetworkConfig, RoutePreset, UiState,
+    normalize_language, now_unix_secs, AppConfig, ConfigError, NetworkConfig, RoutePreset, UiState,
     CURRENT_SCHEMA_VERSION, DEFAULT_PRESET_ID, DEFAULT_PRESET_NAME,
 };
 pub use engine::EngineService;
 pub use error::ServiceError;
 pub use event::{ServiceEvent, ServiceEventReceiver};
+pub use loopmaster_audio_core::{
+    CompressorConfig, DenoiseConfig, DspNodeTarget, DspProbeChannel, DspProbeFrame, DspProbeTarget,
+    DspTelemetrySnapshot, EqBandConfig, EqBandKind, EqConfig, HpfConfig, NodeDspConfig,
+    NoiseGateConfig, RouteDspConfig, DSP_EQ_BAND_COUNT,
+};
 pub use model::{
     DeviceCategory, DeviceCompatibility, DeviceFlow, DeviceFormatSupport, DeviceModel,
     DeviceRepository, DeviceStatus, ProcessModel, ProcessRepository,

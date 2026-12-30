@@ -170,24 +170,29 @@ export function ChevronDownIcon(props: IconProps) {
   );
 }
 
-const SOURCE_KIND_LABELS: Record<string, string> = {
-  device_capture: "设备输入",
-  process_loopback: "应用声音",
-  device_loopback: "设备回环",
-  vban: "网络节点",
-};
+import {
+  remoteTranslate,
+  type RemoteLocale,
+  type RemoteMessageKey,
+} from "../lib/i18n";
 
-const SINK_KIND_LABELS: Record<string, string> = {
-  vban: "网络节点",
-  device: "外部输出",
-};
-
-export function sourceKindLabel(kind: string): string {
-  return SOURCE_KIND_LABELS[kind] ?? "音源";
+export function sourceKindLabel(kind: string, locale: RemoteLocale = "zh-CN"): string {
+  const key = (
+    kind === "device_capture" ||
+    kind === "process_loopback" ||
+    kind === "device_loopback" ||
+    kind === "vban"
+      ? `kind.source.${kind}`
+      : "kind.source.default"
+  ) as RemoteMessageKey;
+  return remoteTranslate(locale, key);
 }
 
-export function sinkKindLabel(kind: string): string {
-  return SINK_KIND_LABELS[kind] ?? "外部输出";
+export function sinkKindLabel(kind: string, locale: RemoteLocale = "zh-CN"): string {
+  return remoteTranslate(
+    locale,
+    kind === "vban" ? "kind.sink.vban" : "kind.sink.device",
+  );
 }
 
 export function SourceKindIcon({ kind, className }: { kind: string; className?: string }) {

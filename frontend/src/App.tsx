@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
 import ChannelCard from "./components/ChannelCard";
 import Column from "./components/Column";
+import DspModal from "./components/DspModal";
 import MonitorCard from "./components/MonitorCard";
 import PickerMenu, { type PickerGroup } from "./components/PickerMenu";
 import SourceCard from "./components/SourceCard";
@@ -17,6 +18,8 @@ import WireLayer from "./components/WireLayer";
 import { computeWires, isExternalEnabled, isSourceEnabled, sanitizeVbanStreamName } from "./lib";
 import { useLoopMaster } from "./useLoopMaster";
 import { listAudioProcesses, processIconDataUri } from "./api";
+import { I18nProvider } from "./i18n";
+import type { DspNodeTarget, NodeDspConfig } from "./types";
 import { isTauriRuntime } from "./runtime";
 import {
   deviceAvailabilityLabel,
@@ -124,6 +127,8 @@ function App() {
     presets,
     presetBusy,
     settings,
+    locale,
+    t,
     loadSettings,
     updateSettings,
     doSwitchPreset,
@@ -159,6 +164,7 @@ function App() {
     setSendEnabled,
     setSendMuted,
     setSendGain,
+    setNodeDsp,
     setSendChannelMap,
     renameSource,
     renameOutputChannel,
@@ -171,6 +177,9 @@ function App() {
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [selectedCard, setSelectedCard] = useState<
     { type: "source" | "channel" | "external"; id: string } | null
+  >(null);
+  const [dspTarget, setDspTarget] = useState<
+    { target: DspNodeTarget; id: string } | null
   >(null);
   // 进程可执行路径 -> 图标 data URI 缓存，打开来源 Picker 时按需加载。
   // 不用 PID 作 key，因为进程重启后 PID 会变化。
@@ -283,7 +292,7 @@ function App() {
     () => [
       {
         key: "router",
-        label: "音频路由",
+        label: t("nav.router"),
         icon: (
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="6" cy="6" r="2.5" />
@@ -297,7 +306,7 @@ function App() {
       },
       {
         key: "presets",
-        label: "预设",
+        label: t("nav.presets"),
         icon: (
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <polygon points="12 2 2 7 12 12 22 7 12 2" />
@@ -308,7 +317,7 @@ function App() {
       },
       {
         key: "devices",
-        label: "设备",
+        label: t("nav.devices"),
         icon: (
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <rect x="3" y="5" width="18" height="12" rx="2" />
@@ -318,13 +327,13 @@ function App() {
         ),
       },
     ],
-    [],
+    [t],
   );
   const sidebarBottomItems: SidebarItem[] = useMemo(
     () => [
       {
         key: "settings",
-        label: "设置",
+        label: t("nav.settings"),
         icon: (
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="12" cy="12" r="3" />
@@ -333,31 +342,33 @@ function App() {
         ),
       },
     ],
-    [],
+    [t],
   );
 
   // "网络节点 (VBAN)" 分组：自动发现节点 + 底部"手动添加"入口。
   const networkNodePickerGroup: PickerGroup = {
-    title: "网络节点 (VBAN)",
+    title: t("picker.groupVban"),
     options: [
       ...(networkNodes.length === 0
         ? [
             {
               value: "__vban_empty__",
-              label: "未发现网络设备，请先在设备页开启网络功能",
+              label: t("picker.vbanEmpty"),
               disabled: true,
             },
           ]
         : networkNodes.map((node) => ({
             value: `vban:${node.node_id}`,
             label: node.name || node.node_id.slice(0, 8),
-            hint: node.addresses[0] ? `${node.addresses[0]}:${node.port}` : "无 IPv4 地址",
+            hint: node.addresses[0]
+              ? `${node.addresses[0]}:${node.port}`
+              : t("picker.vbanNoIp"),
             disabled: node.addresses.length === 0,
             icon: <NetworkIcon />,
           }))),
       {
         value: "__vban_manual__",
-        label: "手动添加网络节点…",
+        label: t("picker.vbanManual"),
         icon: <NetworkIcon />,
       },
     ],
@@ -367,7 +378,7 @@ function App() {
   // capture endpoint 走 DeviceCapture，render endpoint 才能走 DeviceLoopback。
   const sourceGroups = [
     {
-      title: "进程 (Process Loopback)",
+      title: t("picker.groupProcess"),
       options: processes.map((p) => ({
         value: `proc:${p.pid}`,
         label: p.name.replace(/\.exe$/i, ""),
@@ -377,47 +388,47 @@ function App() {
       })),
     },
     {
-      title: "麦克风 / 输入设备 (Microphone)",
+      title: t("picker.groupMic"),
       options: captureDevices
         .filter((d) => d.category === "input_mic")
         .map((d) => ({
           value: `device:${d.id}`,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <MicIcon />,
         })),
     },
     {
-      title: "回环输入设备 (Capture)",
+      title: t("picker.groupCaptureLoopback"),
       options: captureDevices
         .filter((d) => d.category === "input_loopback")
         .map((d) => ({
           value: `device:${d.id}`,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <LoopbackIcon />,
         })),
     },
     {
-      title: "虚拟设备 (Virtual Device)",
+      title: t("picker.groupVirtual"),
       options: captureDevices
         .filter((d) => d.category === "input_virtual")
         .map((d) => ({
           value: `device:${d.id}`,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <VirtualIcon />,
         })),
     },
     {
-      title: "播放设备回环 (Render Loopback)",
+      title: t("picker.groupRenderLoopback"),
       options: renderDevices.map((d) => ({
         value: `device:${d.id}`,
         label: d.name,
-        hint: deviceAvailabilityLabel(d),
+        hint: deviceAvailabilityLabel(d, locale),
         disabled: !isDeviceSelectable(d),
         icon: <LoopbackIcon />,
       })),
@@ -427,47 +438,47 @@ function App() {
 
   const hardwareSourceRebindGroups: PickerGroup[] = [
     {
-      title: "麦克风 / 输入设备 (Microphone)",
+      title: t("picker.groupMic"),
       options: captureDevices
         .filter((d) => d.category === "input_mic")
         .map((d) => ({
           value: d.id,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <MicIcon />,
         })),
     },
     {
-      title: "回环输入设备 (Capture)",
+      title: t("picker.groupCaptureLoopback"),
       options: captureDevices
         .filter((d) => d.category === "input_loopback")
         .map((d) => ({
           value: d.id,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <LoopbackIcon />,
         })),
     },
     {
-      title: "虚拟设备 (Virtual Device)",
+      title: t("picker.groupVirtual"),
       options: captureDevices
         .filter((d) => d.category === "input_virtual")
         .map((d) => ({
           value: d.id,
           label: d.name,
-          hint: deviceAvailabilityLabel(d),
+          hint: deviceAvailabilityLabel(d, locale),
           disabled: !isDeviceSelectable(d),
           icon: <VirtualIcon />,
         })),
     },
     {
-      title: "播放设备回环 (Render Loopback)",
+      title: t("picker.groupRenderLoopback"),
       options: renderDevices.map((d) => ({
         value: d.id,
         label: d.name,
-        hint: deviceAvailabilityLabel(d),
+        hint: deviceAvailabilityLabel(d, locale),
         disabled: !isDeviceSelectable(d),
         icon: <LoopbackIcon />,
       })),
@@ -476,11 +487,11 @@ function App() {
 
   const hardwareExternalRebindGroups: PickerGroup[] = [
     {
-      title: "物理输出 (External Outputs)",
+      title: t("picker.groupExternal"),
       options: renderDevices.map((d) => ({
         value: d.id,
         label: d.name,
-        hint: deviceAvailabilityLabel(d),
+        hint: deviceAvailabilityLabel(d, locale),
         disabled: !isDeviceSelectable(d),
       })),
     },
@@ -604,7 +615,7 @@ function App() {
   async function handleToggleSource(sourceId: string, on: boolean) {
     const sends = route.sends.filter((s) => s.source === sourceId);
     if (sends.length === 0) {
-      setNotice({ text: "请先拖动连线到输出通道，再开启音源", kind: "info" });
+      setNotice({ text: t("notice.wireSourceFirst"), kind: "info" });
       return;
     }
     await Promise.all(sends.map((s) => setSendEnabled(s.id, on)));
@@ -614,7 +625,7 @@ function App() {
   async function handleToggleExternal(externalId: string, on: boolean) {
     const sends = route.sends.filter((s) => s.external_output === externalId);
     if (sends.length === 0) {
-      setNotice({ text: "请先拖动连线到该外部输出，再开启", kind: "info" });
+      setNotice({ text: t("notice.wireMonitorFirst"), kind: "info" });
       return;
     }
     await Promise.all(sends.map((s) => setSendEnabled(s.id, on)));
@@ -705,6 +716,7 @@ function App() {
   }
 
   return (
+    <I18nProvider preference={settings.language} locale={locale}>
     <div className={`app-container mode-stereo ${isMaximized ? "is-maximized" : ""}`}>
       <TitleBar
         engineState={engineState}
@@ -779,14 +791,14 @@ function App() {
           <div className="topology-grid">
             {/* 音源列 */}
             <Column
-              title="Sources"
-              subtitle={`${route.sources.length} ${route.sources.length <= 1 ? "source" : "sources"}`}
-              addTitle="添加音频来源"
+              title={t("router.sourcesTitle")}
+              subtitle={t("router.sourcesCount", { count: route.sources.length })}
+              addTitle={t("router.addSource")}
               addNode={
                 <PickerMenu
-                  title="音频来源 (Audio Sources)"
+                  title={t("picker.sourceMenuTitle")}
                   trigger={
-                    <button className="btn-add-node" title="添加音频来源">
+                    <button className="btn-add-node" title={t("router.addSource")}>
                       +
                     </button>
                   }
@@ -801,7 +813,7 @@ function App() {
               }
             >
               {route.sources.length === 0 ? (
-                <div className="empty-card">点击上方 + 添加音源。</div>
+                <div className="empty-card">{t("router.emptySources")}</div>
               ) : (
                 route.sources.map((s) => {
                   const [ml, mr] = nodeMeter(sourceSendIds(s.id));
@@ -831,6 +843,7 @@ function App() {
                     onSetMuted={(sendId, m) => void setSendMuted(sendId, m)}
                     onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameSource(id, name)}
+                    onOpenDsp={() => setDspTarget({ target: "source", id: s.id })}
                     onSelect={() => setSelectedCard({ type: "source", id: s.id })}
                   />
                   );
@@ -840,13 +853,13 @@ function App() {
 
             {/* 输出通道列 */}
             <Column
-              title="Output Channels"
-              subtitle={`${route.output_channels.length} ${route.output_channels.length <= 1 ? "channel" : "channels"}`}
-              addTitle="添加输出通道"
+              title={t("router.channelsTitle")}
+              subtitle={t("router.channelsCount", { count: route.output_channels.length })}
+              addTitle={t("router.addChannel")}
               onAdd={() => void addOutputChannel()}
             >
               {route.output_channels.length === 0 ? (
-                <div className="empty-card">尚未添加输出通道。点击上方 + 按钮添加。</div>
+                <div className="empty-card">{t("router.emptyChannels")}</div>
               ) : (
                 route.output_channels.map((ch) => {
                   const [ml, mr] = nodeMeter(channelSendIds(ch.id));
@@ -859,6 +872,7 @@ function App() {
                     isSelected={selectedCard?.type === "channel" && selectedCard.id === ch.id}
                     onRemove={(id) => void removeOutputChannel(id)}
                     onRename={(id, name) => void renameOutputChannel(id, name)}
+                    onOpenDsp={() => setDspTarget({ target: "bus", id: ch.id })}
                     onSelect={() => setSelectedCard({ type: "channel", id: ch.id })}
                   />
                   );
@@ -868,14 +882,14 @@ function App() {
 
             {/* 外部输出列 */}
             <Column
-              title="Monitors"
-              subtitle={`${route.external_outputs.length} ${route.external_outputs.length <= 1 ? "device" : "devices"}`}
-              addTitle="添加外部输出"
+              title={t("router.monitorsTitle")}
+              subtitle={t("router.monitorsCount", { count: route.external_outputs.length })}
+              addTitle={t("router.addMonitor")}
               addNode={
                 <PickerMenu
-                  title="物理输出设备 (External Outputs)"
+                  title={t("picker.monitorMenuTitle")}
                   trigger={
-                    <button className="btn-add-node" title="添加外部输出">
+                    <button className="btn-add-node" title={t("router.addMonitor")}>
                       +
                     </button>
                   }
@@ -886,7 +900,7 @@ function App() {
               }
             >
               {route.external_outputs.length === 0 ? (
-                <div className="empty-card">点击上方 + 添加外部输出。</div>
+                <div className="empty-card">{t("router.emptyMonitors")}</div>
               ) : (
                 route.external_outputs.map((ext) => {
                   const [ml, mr] = nodeMeter(externalSendIds(ext.id));
@@ -913,6 +927,7 @@ function App() {
                     onSetMuted={(sendId, muted) => void setSendMuted(sendId, muted)}
                     onSetChannelMap={(sendId, map) => void setSendChannelMap(sendId, map)}
                     onRename={(id, name) => void renameExternalOutput(id, name)}
+                    onOpenDsp={() => setDspTarget({ target: "sink", id: ext.id })}
                     onSelect={() => setSelectedCard({ type: "external", id: ext.id })}
                   />
                   );
@@ -931,7 +946,7 @@ function App() {
                 if (selectedCard) handleDeleteSelectedCard();
                 else if (selectedWireId) handleDeleteWire();
               }}
-              title="删除选中的项目"
+              title={t("router.deleteSelectedTitle")}
             >
               <svg
                 width="14"
@@ -944,11 +959,11 @@ function App() {
                 <polyline points="3 6 5 6 21 6" />
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
               </svg>
-              <span>删除 (Delete)</span>
+              <span>{t("router.deleteSelected")}</span>
             </button>
           </div>
           <div className="footer-right">
-            <span className="footer-hint">点击卡片或连线选中，按 Delete 删除</span>
+            <span className="footer-hint">{t("router.footerHint")}</span>
           </div>
         </footer>
       </div>
@@ -957,10 +972,10 @@ function App() {
             <div className="placeholder-view-inner">
               <div className="placeholder-view-title">
                 {sidebarTopItems.find((i) => i.key === activeView)?.label
-                  ?? "未知页面"}
+                  ?? t("common.unknownPage")}
               </div>
               <div className="placeholder-view-hint">
-                此页面尚未实现，待确认功能后再补充内容。
+                {t("common.placeholderHint")}
               </div>
             </div>
           </div>
@@ -973,7 +988,39 @@ function App() {
         onClose={() => setManualDialogOpen(false)}
         onSubmit={(params) => void addManualNode(params)}
       />
+
+      {/* 节点原生轻量 DSP 弹窗（0 ms 效果链 + 可选 +10 ms AI 语音降噪） */}
+      {(() => {
+        if (!dspTarget) return null;
+        const found: { name: string; dsp?: NodeDspConfig } | null = (() => {
+          if (dspTarget.target === "source") {
+            const s = route.sources.find((item) => item.id === dspTarget.id);
+            return s ? { name: s.display_name, dsp: s.dsp } : null;
+          }
+          if (dspTarget.target === "bus") {
+            const b = route.output_channels.find((item) => item.id === dspTarget.id);
+            return b ? { name: b.display_name, dsp: b.dsp } : null;
+          }
+          const ext = route.external_outputs.find((item) => item.id === dspTarget.id);
+          return ext ? { name: ext.display_name, dsp: ext.dsp } : null;
+        })();
+        if (!found) return null;
+        return (
+          <DspModal
+            target={dspTarget.target}
+            nodeId={dspTarget.id}
+            nodeName={found.name}
+            engineRunning={engineState.running}
+            config={found.dsp}
+            onChange={(next, options) =>
+              setNodeDsp(dspTarget.target, dspTarget.id, next, options)
+            }
+            onClose={() => setDspTarget(null)}
+          />
+        );
+      })()}
     </div>
+    </I18nProvider>
   );
 }
 

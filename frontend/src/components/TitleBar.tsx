@@ -1,4 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useI18n } from "../i18n";
 import type { EngineStateBrief } from "../types";
 import { isTauriRuntime } from "../runtime";
 
@@ -15,17 +16,18 @@ export default function TitleBar({
   sidebarCollapsed?: boolean;
   isMaximized?: boolean;
 }) {
+  const { t } = useI18n();
   // 后端 as_str() 返回首字母大写（"Stopped" 等），前端匹配需大小写不敏感。
   const stateKey = engineState.state.toLowerCase();
   const badgeClass = `engine-status-badge ${engineState.running ? "active" : ""}`;
   const dotClass = `status-dot status-${stateKey}`;
   const stateLabel =
     {
-      stopped: "已停止",
-      running: "运行中",
-      degraded: "降级",
-      reconnecting: "重连中",
-      failed: "失败",
+      stopped: t("state.stopped"),
+      running: t("state.running"),
+      degraded: t("state.degraded"),
+      reconnecting: t("state.reconnecting"),
+      failed: t("state.failed"),
     }[stateKey] ?? engineState.state;
 
   // Vite 直开时没有 Tauri runtime；保留页面可渲染，窗口控制仅在桌面壳中启用。
@@ -91,8 +93,8 @@ export default function TitleBar({
             type="button"
             className="sidebar-toggle"
             onClick={onToggleSidebar}
-            aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
-            title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+            aria-label={sidebarCollapsed ? t("titlebar.expandSidebar") : t("titlebar.collapseSidebar")}
+            title={sidebarCollapsed ? t("titlebar.expandSidebar") : t("titlebar.collapseSidebar")}
           >
             <svg
               width="15"
@@ -117,17 +119,17 @@ export default function TitleBar({
       <div className="titlebar-center">
         <div className={badgeClass} id="engine-status-badge">
           <span className={dotClass} />
-          <span>音频路由 · {stateLabel}</span>
+          <span>{t("titlebar.engineBadge", { state: stateLabel })}</span>
         </div>
         {engineState.last_error && (
           <span className="titlebar-error" title={engineState.last_error}>
-            最近错误：{engineState.last_error}
+            {t("titlebar.lastError", { error: engineState.last_error })}
           </span>
         )}
       </div>
 
       <div className="titlebar-right">
-        <label className="switch" title="总引擎开关">
+        <label className="switch" title={t("titlebar.engineSwitch")}>
           <input
             type="checkbox"
             checked={engineState.running}
@@ -140,8 +142,8 @@ export default function TitleBar({
             type="button"
             className="win-btn win-btn-min"
             onClick={handleMinimize}
-            aria-label="最小化"
-            title="最小化"
+            aria-label={t("titlebar.minimize")}
+            title={t("titlebar.minimize")}
           >
             <svg width="10" height="10" viewBox="0 0 10 10">
               <line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" strokeWidth="1" />
@@ -151,8 +153,8 @@ export default function TitleBar({
             type="button"
             className="win-btn win-btn-max"
             onClick={handleToggleMaximize}
-            aria-label={isMaximized ? "还原" : "最大化"}
-            title={isMaximized ? "还原" : "最大化"}
+            aria-label={isMaximized ? t("titlebar.restore") : t("titlebar.maximize")}
+            title={isMaximized ? t("titlebar.restore") : t("titlebar.maximize")}
           >
             {isMaximized ? (
               <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1">
@@ -169,8 +171,8 @@ export default function TitleBar({
             type="button"
             className="win-btn win-btn-close"
             onClick={handleClose}
-            aria-label="关闭"
-            title="关闭（隐藏到托盘，从托盘菜单退出）"
+            aria-label={t("common.close")}
+            title={t("titlebar.closeTitle")}
           >
             <svg width="10" height="10" viewBox="0 0 10 10">
               <line x1="0" y1="0" x2="10" y2="10" stroke="currentColor" strokeWidth="1" />

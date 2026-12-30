@@ -1,8 +1,9 @@
 //! 路由编辑：UI 暂存配置，提交后整体校验并冻结为不可变快照。
 
 use loopmaster_audio_core::{
-    BusId, BusSpec, EndpointId, RouteGraph, RouteGraphError, RouteGraphSnapshot, SendId, SendSpec,
-    SinkId, SinkKind, SinkSpec, SourceId, SourceKind, SourceSpec,
+    BusId, BusSpec, DspNodeTarget, EndpointId, NodeDspConfig, RouteGraph, RouteGraphError,
+    RouteGraphSnapshot, SendId, SendSpec, SinkId, SinkKind, SinkSpec, SourceId, SourceKind,
+    SourceSpec,
 };
 
 /// 路由编辑操作：应用后整体校验，任何一步失败都不落盘。
@@ -56,6 +57,12 @@ pub enum RouteEdit {
         device_name: String,
         display_name: Option<String>,
     },
+    /// 更新单个节点的轻量 DSP 配置（支持运行期热更新，不触发重启）。
+    SetNodeDsp {
+        target: DspNodeTarget,
+        node_id: String,
+        dsp: NodeDspConfig,
+    },
 }
 
 /// 路由编辑会话：UI 编辑暂存配置，提交后整体校验并冻结为快照。
@@ -84,6 +91,7 @@ impl RouteEditor {
                     return Err(RouteGraphError::MissingSource(id.0.clone()));
                 }
                 self.draft.sources.retain(|s| s.id != id);
+                self.draft.dsp.remove(DspNodeTarget::Source, &id.0);
                 self.draft.sends.retain(|send| {
                     !matches!(send, SendSpec::SourceToBus { source_id, .. } if *source_id == id)
                 });
@@ -94,6 +102,7 @@ impl RouteEditor {
                     return Err(RouteGraphError::MissingBus(id.0.clone()));
                 }
                 self.draft.buses.retain(|bus| bus.id != id);
+                self.draft.dsp.remove(DspNodeTarget::Bus, &id.0);
                 self.draft.sends.retain(|send| {
                     !matches!(send,
                         SendSpec::SourceToBus { bus_id, .. } | SendSpec::BusToSink { bus_id, .. }
@@ -107,6 +116,7 @@ impl RouteEditor {
                     return Err(RouteGraphError::MissingSink(id.0.clone()));
                 }
                 self.draft.sinks.retain(|s| s.id != id);
+                self.draft.dsp.remove(DspNodeTarget::Sink, &id.0);
                 self.draft.sends.retain(
                     |send| !matches!(send, SendSpec::BusToSink { sink_id, .. } if *sink_id == id),
                 );
@@ -250,6 +260,13 @@ impl RouteEditor {
                     sink.display_name = name;
                 }
             }
+            RouteEdit::SetNodeDsp {
+                target,
+                node_id,
+                dsp,
+            } => {
+                self.draft.dsp.set(target, &node_id, dsp);
+            }
         }
         if let Err(error) = self.draft.validate() {
             self.draft = previous;
@@ -335,6 +352,7 @@ mod tests {
                 source_send("b-mix", "b", "mix"),
                 bus_send("mix-out", "mix", "out"),
             ],
+            dsp: Default::default(),
         }
     }
 
@@ -488,5 +506,54 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, RouteGraphError::InvalidNode(_)));
+    }
+
+    #[test]
+    fn node_dsp_validates_rolls_back_and_cascades_on_delete() {
+        let mut editor = RouteEditor::new(graph());
+        let mut cfg = NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.hpf.enabled = true;
+        editor
+            .apply(RouteEdit::SetNodeDsp {
+                target: DspNodeTarget::Source,
+                node_id: "a".into(),
+                dsp: cfg.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            editor.draft().dsp.get(DspNodeTarget::Source, "a"),
+            Some(&cfg)
+        );
+
+        let before = editor.draft().clone();
+        let err = editor
+            .apply(RouteEdit::SetNodeDsp {
+                target: DspNodeTarget::Source,
+                node_id: "missing".into(),
+                dsp: cfg.clone(),
+            })
+            .unwrap_err();
+        assert_eq!(err, RouteGraphError::MissingSource("missing".into()));
+        assert_eq!(editor.draft(), &before);
+
+        let mut bad = cfg;
+        bad.eq.bands[0].gain_db = 99.0;
+        let err = editor
+            .apply(RouteEdit::SetNodeDsp {
+                target: DspNodeTarget::Source,
+                node_id: "a".into(),
+                dsp: bad,
+            })
+            .unwrap_err();
+        assert!(matches!(err, RouteGraphError::InvalidDsp(_)));
+        assert_eq!(editor.draft(), &before);
+
+        editor
+            .apply(RouteEdit::RemoveSource(SourceId("a".into())))
+            .unwrap();
+        assert!(editor.draft().dsp.get(DspNodeTarget::Source, "a").is_none());
     }
 }

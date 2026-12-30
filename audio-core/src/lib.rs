@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod dsp;
+mod dsp_config;
+mod dsp_probe;
 mod fifo;
 mod mixer;
 mod resampler;
@@ -12,6 +15,15 @@ mod route_snapshot;
 mod test_tone;
 pub mod vban;
 
+pub use dsp::{tap_bypassed_block, NodeDspProcessor};
+pub use dsp_config::{
+    CompressorConfig, DenoiseConfig, DspNodeTarget, EqBandConfig, EqBandKind, EqConfig, HpfConfig,
+    NodeDspConfig, NoiseGateConfig, RouteDspConfig, DSP_EQ_BAND_COUNT,
+};
+pub use dsp_probe::{
+    DspProbeChannel, DspProbeConsumer, DspProbeFrame, DspProbeProducer, DspProbeSlot,
+    DspProbeTarget, DspTelemetrySnapshot, DSP_PROBE_FFT_SIZE, DSP_PROBE_SPECTRUM_BINS,
+};
 pub use fifo::{
     AudioFifo, AudioFifoConsumer, AudioFifoProducer, FifoConfigError, LossyFifo, PopResult,
     PushResult, UnalignedSamples,
@@ -201,6 +213,9 @@ pub struct RouteGraph {
     pub buses: Vec<BusSpec>,
     pub sinks: Vec<SinkSpec>,
     pub sends: Vec<SendSpec>,
+    /// 节点级轻量 DSP 配置（`serde(default)` 兼容旧配置，空时省略）。
+    #[serde(default, skip_serializing_if = "RouteDspConfig::is_empty")]
+    pub dsp: RouteDspConfig,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -233,6 +248,8 @@ pub enum RouteGraphError {
     InvalidGain(f32),
     #[error("节点类型不支持该操作: {0}")]
     InvalidNode(String),
+    #[error("DSP 配置非法: {0}")]
+    InvalidDsp(String),
 }
 
 impl RouteGraph {
@@ -334,6 +351,24 @@ impl RouteGraph {
             if !send.gain_db().is_finite() || !(-60.0..=12.0).contains(&send.gain_db()) {
                 return Err(RouteGraphError::InvalidGain(send.gain_db()));
             }
+        }
+        for (id, cfg) in &self.dsp.sources {
+            if !source_ids.contains(&SourceId(id.clone())) {
+                return Err(RouteGraphError::MissingSource(id.clone()));
+            }
+            cfg.validate()?;
+        }
+        for (id, cfg) in &self.dsp.buses {
+            if !bus_ids.contains(&BusId(id.clone())) {
+                return Err(RouteGraphError::MissingBus(id.clone()));
+            }
+            cfg.validate()?;
+        }
+        for (id, cfg) in &self.dsp.sinks {
+            if !sink_ids.contains(&SinkId(id.clone())) {
+                return Err(RouteGraphError::MissingSink(id.clone()));
+            }
+            cfg.validate()?;
         }
         Ok(())
     }

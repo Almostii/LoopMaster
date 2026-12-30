@@ -16,6 +16,84 @@ export interface ProcessBrief {
   executable_path: string | null;
 }
 
+export type DspNodeTarget = "source" | "bus" | "sink";
+export type EqBandKind = "low_shelf" | "peak" | "high_shelf";
+
+export interface HpfConfig {
+  enabled: boolean;
+  freq_hz: number;
+  slope_db: 12 | 24;
+}
+
+export interface DenoiseConfig {
+  enabled: boolean;
+  strength: number;
+}
+
+export interface NoiseGateConfig {
+  enabled: boolean;
+  threshold_db: number;
+  attack_ms: number;
+  hold_ms: number;
+  release_ms: number;
+  range_db: number;
+}
+
+export interface EqBandConfig {
+  enabled: boolean;
+  kind: EqBandKind;
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+}
+
+export interface EqConfig {
+  enabled: boolean;
+  bands: [EqBandConfig, EqBandConfig, EqBandConfig, EqBandConfig, EqBandConfig];
+}
+
+export interface CompressorConfig {
+  enabled: boolean;
+  threshold_db: number;
+  ratio: number;
+  attack_ms: number;
+  release_ms: number;
+  makeup_db: number;
+  knee_db: number;
+  limiter_enabled: boolean;
+  limiter_ceiling_db: number;
+}
+
+export interface NodeDspConfig {
+  enabled: boolean;
+  hpf: HpfConfig;
+  denoise: DenoiseConfig;
+  gate: NoiseGateConfig;
+  eq: EqConfig;
+  compressor: CompressorConfig;
+}
+
+export interface DspProbeFrame {
+  pre_denoise_peak: number;
+  post_denoise_peak: number;
+  pre_denoise_rms: number;
+  post_denoise_rms: number;
+  vad_prob: number;
+  gate_open: boolean;
+  gate_gain_db: number;
+  comp_in_db: number;
+  comp_out_db: number;
+  comp_gr_db: number;
+  limiter_active: boolean;
+}
+
+export interface DspTelemetrySnapshot {
+  active: boolean;
+  spectrum_pre_db: number[];
+  spectrum_post_db: number[];
+  frames: DspProbeFrame[];
+}
+
 export interface SourceBrief {
   id: string;
   kind: string;
@@ -24,11 +102,13 @@ export interface SourceBrief {
   process_id: number | null;
   executable_path: string | null;
   device_name?: string | null;
+  dsp?: NodeDspConfig;
 }
 
 export interface ChannelBrief {
   id: string;
   display_name: string;
+  dsp?: NodeDspConfig;
 }
 
 export interface ExternalOutputBrief {
@@ -40,6 +120,7 @@ export interface ExternalOutputBrief {
   /** VBAN 网络目标的流名（kind === "vban" 时使用）。 */
   stream_name?: string | null;
   device_name?: string | null;
+  dsp?: NodeDspConfig;
 }
 
 /** 硬件端点自动重绑事件单条记录。 */
@@ -55,6 +136,7 @@ export interface ReboundDeviceItem {
 /** 应用设置（设置页持久化内容）。 */
 export interface AppSettings {
   theme: string;
+  language: "auto" | "zh-CN" | "en" | "ja";
   start_on_boot: boolean;
   launch_hidden: boolean;
 }

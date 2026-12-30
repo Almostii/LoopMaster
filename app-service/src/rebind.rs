@@ -464,6 +464,7 @@ mod tests {
                 ),
             ],
             sends: Vec::new(),
+            dsp: Default::default(),
         };
 
         let live = vec![
@@ -525,6 +526,7 @@ mod tests {
                 Some("Analogue 3/4 (3- Audient iD14)"),
             )],
             sends: Vec::new(),
+            dsp: Default::default(),
         };
 
         let live = vec![
@@ -578,6 +580,7 @@ mod tests {
                 None,
             )],
             sends: Vec::new(),
+            dsp: Default::default(),
         };
 
         let live = vec![
@@ -621,6 +624,7 @@ mod tests {
                 None,
             )],
             sends: Vec::new(),
+            dsp: Default::default(),
         };
 
         let live = vec![
@@ -673,6 +677,7 @@ mod tests {
             buses: Vec::new(),
             sinks: Vec::new(),
             sends: Vec::new(),
+            dsp: Default::default(),
         };
         let live = vec![device(
             "{0.0.1.00000000}.{new-guid}",
