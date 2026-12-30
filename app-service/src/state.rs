@@ -22,7 +22,8 @@ use loopmaster_audio_windows::{AudioEngineState, MonitorTapEndpoint};
 
 use crate::command::EngineCommand;
 use crate::config::{
-    now_unix_secs, AppConfig, ConfigError, RoutePreset, DEFAULT_PRESET_ID, DEFAULT_PRESET_NAME,
+    normalize_language, now_unix_secs, AppConfig, ConfigError, RoutePreset, DEFAULT_PRESET_ID,
+    DEFAULT_PRESET_NAME,
 };
 use crate::engine::EngineService;
 use crate::error::ServiceError;
@@ -126,6 +127,7 @@ fn starter_blank_graph() -> RouteGraph {
         }],
         sinks: Vec::new(),
         sends: Vec::new(),
+        dsp: Default::default(),
     }
 }
 
@@ -142,13 +144,19 @@ fn preset_summary(preset: &RoutePreset, active_id: &str) -> PresetSummary {
     }
 }
 
+fn default_language() -> String {
+    "auto".into()
+}
+
 /// 应用设置 DTO（前端设置页持久化的内容）。
 ///
 /// 从 Tauri 壳层下沉到应用服务层：设置属于权威状态，由 StateHub 持有，
-/// 壳层命令只是读写投影。字段与序列化格式保持不变，前端零改动。
+/// 壳层命令只是读写投影。字段与序列化格式向后兼容。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub start_on_boot: bool,
     pub launch_hidden: bool,
 }
@@ -157,6 +165,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "light".into(),
+            language: default_language(),
             start_on_boot: false,
             launch_hidden: false,
         }
@@ -169,6 +178,7 @@ impl AppSettings {
         match AppConfig::load_from(config_path) {
             Ok(config) => Self {
                 theme: config.ui_state.theme().to_string(),
+                language: config.ui_state.language().to_string(),
                 start_on_boot: config.ui_state.start_on_boot,
                 launch_hidden: config.ui_state.launch_hidden,
             },
@@ -187,6 +197,7 @@ impl AppSettings {
             Err(e) => return Err(e),
         };
         config.ui_state.theme = self.theme.clone();
+        config.ui_state.language = normalize_language(&self.language).to_string();
         config.ui_state.start_on_boot = self.start_on_boot;
         config.ui_state.launch_hidden = self.launch_hidden;
         config.save_to(config_path)
@@ -431,6 +442,15 @@ impl StateHub {
             RouteEdit::SetSendEnabled { send_id, enabled } => Some(EngineCommand::SetSendEnabled {
                 send_id: send_id.clone(),
                 enabled: *enabled,
+            }),
+            RouteEdit::SetNodeDsp {
+                target,
+                node_id,
+                dsp,
+            } => Some(EngineCommand::SetNodeDsp {
+                target: *target,
+                node_id: node_id.clone(),
+                dsp: dsp.clone(),
             }),
             _ => None,
         };
@@ -853,12 +873,37 @@ mod tests {
         let path = temp_config_path("settings");
         let settings = AppSettings {
             theme: "dark".into(),
+            language: "ja".into(),
             start_on_boot: true,
             launch_hidden: false,
         };
         settings.save_to_config(&path).unwrap();
         let loaded = AppSettings::load_from_config(&path);
         assert_eq!(loaded, settings);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_language_defaults_and_normalizes_invalid_values() {
+        let path = temp_config_path("settings-lang");
+        let invalid = AppSettings {
+            theme: "light".into(),
+            language: "xx-INVALID".into(),
+            start_on_boot: false,
+            launch_hidden: false,
+        };
+        invalid.save_to_config(&path).unwrap();
+        let loaded = AppSettings::load_from_config(&path);
+        assert_eq!(loaded.language, "auto");
+
+        for (raw, expected) in [("zh-CN", "zh-CN"), ("en", "en"), ("ja", "ja")] {
+            let s = AppSettings {
+                language: raw.into(),
+                ..AppSettings::default()
+            };
+            s.save_to_config(&path).unwrap();
+            assert_eq!(AppSettings::load_from_config(&path).language, expected);
+        }
         let _ = std::fs::remove_file(&path);
     }
 

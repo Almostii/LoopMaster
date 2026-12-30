@@ -314,12 +314,23 @@ fn migrate_v1(config: V1Config) -> Result<AppConfig, ConfigError> {
             buses,
             sinks: config.graph.sinks,
             sends,
+            dsp: Default::default(),
         },
         ui_state: config.ui_state,
         network: config.network,
         presets: Vec::new(),
         active_preset_id: None,
     })
+}
+
+/// 归一化语言偏好配置（缺省或非法值统一回退 `"auto"`，跟随系统语言）。
+pub fn normalize_language(raw: &str) -> &'static str {
+    match raw.trim() {
+        "zh-CN" | "zh" | "zh-Hans" => "zh-CN",
+        "en" | "en-US" | "en-GB" => "en",
+        "ja" | "ja-JP" => "ja",
+        _ => "auto",
+    }
 }
 
 /// 预设附加的 UI 选择。
@@ -331,6 +342,9 @@ pub struct UiState {
     /// 外观主题："light" | "dark"。默认浅色。
     #[serde(default)]
     pub theme: String,
+    /// 界面语言偏好："auto" | "zh-CN" | "en" | "ja"。默认跟随系统语言。
+    #[serde(default)]
+    pub language: String,
     /// 是否开机自启动。
     #[serde(default)]
     pub start_on_boot: bool,
@@ -347,6 +361,11 @@ impl UiState {
         } else {
             "light"
         }
+    }
+
+    /// 取当前语言偏好，缺失/非法时回退到 `"auto"`（跟随系统）。
+    pub fn language(&self) -> &'static str {
+        normalize_language(&self.language)
     }
 }
 
@@ -430,6 +449,7 @@ mod v2_tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         }
     }
 
@@ -665,6 +685,7 @@ mod v2_tests {
                     enabled: true,
                     channel_map: Vec::new(),
                 }],
+                dsp: Default::default(),
             },
             updated_at_unix: 0,
         });
@@ -673,5 +694,34 @@ mod v2_tests {
             AppConfig::from_json(&bytes).unwrap_err(),
             ConfigError::Graph(_)
         ));
+    }
+
+    #[test]
+    fn dsp_config_round_trips_and_omits_when_empty() {
+        let mut g = graph();
+        let plain_json = String::from_utf8(AppConfig::new(g.clone()).to_json().unwrap()).unwrap();
+        assert!(!plain_json.contains("\"dsp\""));
+
+        let mut cfg = loopmaster_audio_core::NodeDspConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.hpf.enabled = true;
+        cfg.eq.enabled = true;
+        cfg.eq.bands[2].gain_db = 4.5;
+        g.dsp.set(
+            loopmaster_audio_core::DspNodeTarget::Source,
+            "source",
+            cfg.clone(),
+        );
+        let config = AppConfig::new(g);
+        let loaded = AppConfig::from_json(&config.to_json().unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .graph
+                .dsp
+                .get(loopmaster_audio_core::DspNodeTarget::Source, "source"),
+            Some(&cfg)
+        );
     }
 }

@@ -7,8 +7,8 @@ use loopmaster_app_service::{
     ProcessModel, RouteEdit, ServiceError,
 };
 use loopmaster_audio_core::{
-    BusId, BusSpec, EndpointId, RouteGraph, SendId, SendSpec, SinkId, SinkKind, SinkSpec, SourceId,
-    SourceKind, SourceSpec,
+    BusId, BusSpec, DspNodeTarget, EndpointId, NodeDspConfig, RouteGraph, SendId, SendSpec, SinkId,
+    SinkKind, SinkSpec, SourceId, SourceKind, SourceSpec,
 };
 use loopmaster_audio_windows::{AudioEngineState, AudioEngineStats, AudioEngineStatus};
 
@@ -120,12 +120,16 @@ pub(crate) struct SourceBrief {
     pub executable_path: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
+    #[serde(default)]
+    pub dsp: NodeDspConfig,
 }
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ChannelBrief {
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub dsp: NodeDspConfig,
 }
 
 #[derive(Clone, Serialize)]
@@ -139,6 +143,8 @@ pub(crate) struct ExternalOutputBrief {
     pub stream_name: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
+    #[serde(default)]
+    pub dsp: NodeDspConfig,
 }
 
 #[allow(dead_code)]
@@ -282,6 +288,11 @@ pub(crate) enum RouteEditRequest {
         endpoint_id: String,
         device_name: String,
     },
+    SetNodeDsp {
+        target: DspNodeTarget,
+        id: String,
+        dsp: NodeDspConfig,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +416,11 @@ impl RouteProfileSnapshot {
                 process_id: s.process_id,
                 executable_path: s.executable_path.clone(),
                 device_name: s.device_name.clone(),
+                dsp: graph
+                    .dsp
+                    .get(DspNodeTarget::Source, &s.id.0)
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
 
@@ -414,6 +430,11 @@ impl RouteProfileSnapshot {
             .map(|b| ChannelBrief {
                 id: b.id.0.clone(),
                 display_name: b.display_name.clone(),
+                dsp: graph
+                    .dsp
+                    .get(DspNodeTarget::Bus, &b.id.0)
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
 
@@ -430,6 +451,11 @@ impl RouteProfileSnapshot {
                 },
                 stream_name: s.stream_name.clone(),
                 device_name: s.device_name.clone(),
+                dsp: graph
+                    .dsp
+                    .get(DspNodeTarget::Sink, &s.id.0)
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
 
@@ -663,6 +689,11 @@ pub(crate) fn request_to_route_edit(request: RouteEditRequest) -> Result<RouteEd
                 .into_iter()
                 .map(|[input, output]| (input, output))
                 .collect(),
+        },
+        RouteEditRequest::SetNodeDsp { target, id, dsp } => RouteEdit::SetNodeDsp {
+            target,
+            node_id: id,
+            dsp,
         },
         RouteEditRequest::SetSourceName { .. }
         | RouteEditRequest::SetOutputChannelName { .. }

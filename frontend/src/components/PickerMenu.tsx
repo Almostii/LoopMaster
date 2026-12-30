@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { useI18n } from "../i18n";
 
 export interface PickerOption {
   value: string;
@@ -33,6 +34,7 @@ export default function PickerMenu({
   onOpen?: () => void;
   loading?: boolean;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [menuStyle, setMenuStyle] = useState<{
     top?: number;
@@ -163,9 +165,9 @@ export default function PickerMenu({
       }}
     >
       {loading ? (
-        <div className="dropdown-item muted">加载中…</div>
+        <div className="dropdown-item muted">{t("common.loading")}</div>
       ) : allEmpty ? (
-        <div className="dropdown-item muted">暂无可用项</div>
+        <div className="dropdown-item muted">{t("common.empty")}</div>
       ) : (
         resolvedGroups.map((group, i) => (
           <div key={group.title} className="dropdown-group">

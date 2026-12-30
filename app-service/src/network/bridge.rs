@@ -637,6 +637,7 @@ mod tests {
                     channel_map: Vec::new(),
                 },
             ],
+            dsp: Default::default(),
         };
         graph.validate().unwrap();
 

@@ -33,12 +33,19 @@ import {
   type RouteEditRequest,
 } from "./api";
 import { formatError, freshId } from "./lib";
+import {
+  translate,
+  useResolvedLocale,
+  type TranslateFn,
+} from "./i18n";
 import type {
   AppSettings,
   DeviceBrief,
+  DspNodeTarget,
   EngineStateBrief,
   EngineStatsEvent,
   NetworkNodeBrief,
+  NodeDspConfig,
   PresetSummary,
   PresetSwitchReport,
   ProcessBrief,
@@ -74,9 +81,18 @@ export function useLoopMaster() {
   const [presetBusy, setPresetBusy] = useState(false);
   const [settings, setSettings] = useState<AppSettings>({
     theme: "light",
+    language: "auto",
     start_on_boot: false,
     launch_hidden: false,
   });
+
+  const locale = useResolvedLocale(settings.language);
+  const t = useCallback<TranslateFn>(
+    (key, vars) => translate(locale, key, vars),
+    [locale],
+  );
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const busyRef = useRef(false);
   const routeFetchSeqRef = useRef(0);
@@ -162,16 +178,37 @@ export function useLoopMaster() {
   }, []);
 
   const announcePresetReport = useCallback(
-    (report: PresetSwitchReport, prefix = "已切换到预设") => {
+    (
+      report: PresetSwitchReport,
+      prefixKey:
+        | "notice.presetSwitchedPrefix"
+        | "notice.presetCreatedPrefix"
+        | "notice.presetDuplicatedPrefix" = "notice.presetSwitchedPrefix",
+    ) => {
+      const prefix = tRef.current(prefixKey);
       if (report.engine_restarted) {
-        showNotice(`${prefix}「${report.active_preset_name}」并重载引擎`);
+        showNotice(
+          tRef.current("notice.presetWithReload", {
+            prefix,
+            name: report.active_preset_name,
+          }),
+        );
       } else if (report.engine_stopped_reason) {
         showNotice(
-          `${prefix}「${report.active_preset_name}」（引擎已停止：${report.engine_stopped_reason}）`,
+          tRef.current("notice.presetWithStopped", {
+            prefix,
+            name: report.active_preset_name,
+            reason: report.engine_stopped_reason,
+          }),
           "info",
         );
       } else {
-        showNotice(`${prefix}「${report.active_preset_name}」`);
+        showNotice(
+          tRef.current("notice.presetSimple", {
+            prefix,
+            name: report.active_preset_name,
+          }),
+        );
       }
     },
     [showNotice],
@@ -205,10 +242,10 @@ export function useLoopMaster() {
         const report = await createPreset(name, fromCurrent, activate);
         setPresets(report.presets);
         if (activate) {
-          announcePresetReport(report, "已创建并切换到预设");
+          announcePresetReport(report, "notice.presetCreatedPrefix");
           await Promise.all([refreshRoute(), refreshEngineState()]);
         } else {
-          showNotice(`已创建预设「${name.trim()}」`);
+          showNotice(tRef.current("notice.presetCreated", { name: name.trim() }));
         }
         return true;
       } catch (e) {
@@ -229,10 +266,10 @@ export function useLoopMaster() {
         const report = await duplicatePreset(sourceId, name, activate);
         setPresets(report.presets);
         if (activate) {
-          announcePresetReport(report, "已复制并切换到预设");
+          announcePresetReport(report, "notice.presetDuplicatedPrefix");
           await Promise.all([refreshRoute(), refreshEngineState()]);
         } else {
-          showNotice("已复制预设");
+          showNotice(tRef.current("notice.presetDuplicated"));
         }
         return true;
       } catch (e) {
@@ -252,7 +289,7 @@ export function useLoopMaster() {
       try {
         const next = await renamePreset(presetId, name);
         setPresets(next);
-        showNotice(`已重命名为「${name.trim()}」`);
+        showNotice(tRef.current("notice.presetRenamed", { name: name.trim() }));
         return true;
       } catch (e) {
         showNotice(formatError(e), "error");
@@ -273,14 +310,21 @@ export function useLoopMaster() {
         setPresets(report.presets);
         await Promise.all([refreshRoute(), refreshEngineState()]);
         if (report.engine_restarted) {
-          showNotice(`已删除预设，已切换至「${report.active_preset_name}」并重载引擎`);
+          showNotice(
+            tRef.current("notice.presetDeletedReload", {
+              name: report.active_preset_name,
+            }),
+          );
         } else if (report.engine_stopped_reason) {
           showNotice(
-            `已删除预设，已切换至「${report.active_preset_name}」（引擎已停止：${report.engine_stopped_reason}）`,
+            tRef.current("notice.presetDeletedStopped", {
+              name: report.active_preset_name,
+              reason: report.engine_stopped_reason,
+            }),
             "info",
           );
         } else {
-          showNotice("已删除预设");
+          showNotice(tRef.current("notice.presetDeleted"));
         }
         return true;
       } catch (e) {
@@ -333,13 +377,23 @@ export function useLoopMaster() {
     "set_send_enabled",
     "set_send_muted",
     "set_send_gain",
+    "set_node_dsp",
   ]);
+
+  const dspTimersRef = useRef<Map<string, number>>(new Map());
+  const dspPendingRef = useRef<
+    Map<
+      string,
+      { target: DspNodeTarget; id: string; dsp: NodeDspConfig; noticeText?: string }
+    >
+  >(new Map());
+  const dspInFlightRef = useRef<Set<string>>(new Set());
 
   const restartEngineIfRunning = useCallback(
     async (okMessage: string) => {
       if (!engineStateRef.current.running) return;
       try {
-        showNotice(`${okMessage}；引擎已重启以应用拓扑`);
+        showNotice(tRef.current("notice.engineRestarted", { msg: okMessage }));
         await stopEngine();
         await startEngine();
       } catch (e) {
@@ -373,7 +427,7 @@ export function useLoopMaster() {
           const isTopology = TOPOLOGY_OPS.has(req.op);
           if (isTopology && !options?.skipRestart && engineStateRef.current.running) {
             // 拓扑变更需重启引擎才生效，明确告知并自动重启。
-            showNotice(`${okMessage}；引擎已重启以应用拓扑`);
+            showNotice(tRef.current("notice.engineRestarted", { msg: okMessage }));
             await stopEngine();
             await startEngine();
           } else {
@@ -404,7 +458,7 @@ export function useLoopMaster() {
   const doStartEngine = useCallback(async () => {
     try {
       await startEngine();
-      showNotice("引擎已启动");
+      showNotice(tRef.current("notice.engineStarted"));
     } catch (e) {
       showNotice(formatError(e), "error");
     } finally {
@@ -415,7 +469,7 @@ export function useLoopMaster() {
   const doStopEngine = useCallback(async () => {
     try {
       await stopEngine();
-      showNotice("引擎已停止");
+      showNotice(tRef.current("notice.engineStopped"));
     } catch (e) {
       showNotice(formatError(e), "error");
     } finally {
@@ -426,7 +480,7 @@ export function useLoopMaster() {
   const doReconnect = useCallback(async () => {
     try {
       await requestReconnect();
-      showNotice("已触发重连");
+      showNotice(tRef.current("notice.reconnectTriggered"));
     } catch (e) {
       showNotice(formatError(e), "error");
     } finally {
@@ -454,7 +508,7 @@ export function useLoopMaster() {
           executable_path: req.executable_path ?? null,
           stream_name: req.stream_name ?? null,
         },
-        "已添加音源",
+        tRef.current("notice.sourceAdded"),
         { skipRestart: true },
       );
       if (!added) return;
@@ -469,10 +523,10 @@ export function useLoopMaster() {
             source_id: srcId,
             output_channel_id: snap.output_channels[0].id,
           },
-          "已添加音源并自动连线",
+          tRef.current("notice.sourceAddedWired"),
         );
       } else {
-        await restartEngineIfRunning("已添加音源");
+        await restartEngineIfRunning(tRef.current("notice.sourceAdded"));
       }
     },
     [runEdit, restartEngineIfRunning],
@@ -569,7 +623,7 @@ function cleanProcessName(name: string): string {
           if (exists) return prev.map((n) => (n.node_id === node.node_id ? node : n));
           return [...prev, node];
         });
-        showNotice(`已添加网络节点 ${node.name}`);
+        showNotice(tRef.current("notice.vbanNodeAdded", { name: node.name }));
         return node;
       } catch (e) {
         showNotice(formatError(e), "error");
@@ -584,29 +638,37 @@ function cleanProcessName(name: string): string {
       {
         op: "add_output_channel",
         id: freshId("ch"),
-        display_name: `输出通道 ${route.output_channels.length + 1}`,
+        display_name: tRef.current("router.defaultChannelName", {
+          index: route.output_channels.length + 1,
+        }),
       },
-      "已添加输出通道（拓扑变更需重启引擎生效）",
+      tRef.current("notice.channelAdded"),
     );
   }, [runEdit, route.output_channels.length]);
 
   const removeSource = useCallback(
     async (id: string) => {
-      await runEdit({ op: "remove_source", id }, "已移除音源");
+      await runEdit({ op: "remove_source", id }, tRef.current("notice.sourceRemoved"));
     },
     [runEdit],
   );
 
   const removeOutputChannel = useCallback(
     async (id: string) => {
-      await runEdit({ op: "remove_output_channel", id }, "已移除输出通道");
+      await runEdit(
+        { op: "remove_output_channel", id },
+        tRef.current("notice.channelRemoved"),
+      );
     },
     [runEdit],
   );
 
   const removeExternalOutput = useCallback(
     async (id: string) => {
-      await runEdit({ op: "remove_external_output", id }, "已移除外部输出");
+      await runEdit(
+        { op: "remove_external_output", id },
+        tRef.current("notice.monitorRemoved"),
+      );
     },
     [runEdit],
   );
@@ -621,7 +683,7 @@ function cleanProcessName(name: string): string {
           source_id: sourceId,
           output_channel_id: outputChannelId,
         },
-        "已添加连线（拓扑变更需重启引擎生效）",
+        tRef.current("notice.sendAdded"),
       );
     },
     [runEdit],
@@ -637,7 +699,7 @@ function cleanProcessName(name: string): string {
           output_channel_id: outputChannelId,
           external_output_id: externalOutputId,
         },
-        "已添加连线（拓扑变更需重启引擎生效）",
+        tRef.current("notice.sendAdded"),
       );
     },
     [runEdit],
@@ -653,7 +715,7 @@ function cleanProcessName(name: string): string {
           endpoint_id: device.id,
           display_name: device.name,
         },
-        "已添加外部输出",
+        tRef.current("notice.monitorAdded"),
         { skipRestart: true },
       );
       if (!added) return;
@@ -672,7 +734,7 @@ function cleanProcessName(name: string): string {
           return;
         }
       }
-      await restartEngineIfRunning("已添加外部输出");
+      await restartEngineIfRunning(tRef.current("notice.monitorAdded"));
     },
     [runEdit, addSendToOutput, restartEngineIfRunning],
   );
@@ -691,7 +753,7 @@ function cleanProcessName(name: string): string {
           stream_name: streamName,
           remote_addr: remoteAddr,
         },
-        "已添加网络输出",
+        tRef.current("notice.vbanOutputAdded"),
         { skipRestart: true },
       );
       if (!added) return;
@@ -709,7 +771,7 @@ function cleanProcessName(name: string): string {
           return;
         }
       }
-      await restartEngineIfRunning("已添加网络输出");
+      await restartEngineIfRunning(tRef.current("notice.vbanOutputAdded"));
     },
     [runEdit, addSendToOutput, restartEngineIfRunning],
   );
@@ -746,7 +808,7 @@ function cleanProcessName(name: string): string {
 
   const removeSend = useCallback(
     async (sendId: string) => {
-      await runEdit({ op: "remove_send", id: sendId }, "已删除连线");
+      await runEdit({ op: "remove_send", id: sendId }, tRef.current("notice.sendRemoved"));
     },
     [runEdit],
   );
@@ -755,7 +817,7 @@ function cleanProcessName(name: string): string {
     async (sendId: string, enabled: boolean) => {
       await runEdit(
         { op: "set_send_enabled", id: sendId, enabled },
-        enabled ? "连线已开启" : "连线已关闭",
+        tRef.current(enabled ? "notice.sendEnabled" : "notice.sendDisabled"),
       );
     },
     [runEdit],
@@ -765,7 +827,7 @@ function cleanProcessName(name: string): string {
     async (sendId: string, muted: boolean) => {
       await runEdit(
         { op: "set_send_muted", id: sendId, muted },
-        muted ? "已静音" : "已取消静音",
+        tRef.current(muted ? "notice.muted" : "notice.unmuted"),
       );
     },
     [runEdit],
@@ -775,11 +837,109 @@ function cleanProcessName(name: string): string {
     async (sendId: string, gainDb: number) => {
       await runEdit(
         { op: "set_send_gain", id: sendId, gain_db: gainDb },
-        "已更新增益",
+        tRef.current("notice.gainUpdated"),
       );
     },
     [runEdit],
   );
+
+  // ---------- 节点轻量 DSP 热更新（30ms 尾节流 + 串行保序） ----------
+
+  const flushNodeDspKey = useCallback(
+    async (key: string) => {
+      if (dspInFlightRef.current.has(key)) return;
+      const pending = dspPendingRef.current.get(key);
+      if (!pending) return;
+      dspPendingRef.current.delete(key);
+      dspInFlightRef.current.add(key);
+      try {
+        await applyRouteEdit({
+          op: "set_node_dsp",
+          target: pending.target,
+          id: pending.id,
+          dsp: pending.dsp,
+        });
+        scheduleSaveConfig();
+        if (pending.noticeText) {
+          showNotice(pending.noticeText);
+        }
+      } catch (e) {
+        showNotice(formatError(e), "error");
+        await refreshRoute();
+      } finally {
+        dspInFlightRef.current.delete(key);
+        if (dspPendingRef.current.has(key)) {
+          void flushNodeDspKey(key);
+        }
+      }
+    },
+    [scheduleSaveConfig, showNotice, refreshRoute],
+  );
+
+  const setNodeDsp = useCallback(
+    (
+      target: DspNodeTarget,
+      id: string,
+      dsp: NodeDspConfig,
+      options?: { immediate?: boolean; noticeText?: string },
+    ) => {
+      setRoute((prev) => {
+        if (target === "source") {
+          return {
+            ...prev,
+            sources: prev.sources.map((s) => (s.id === id ? { ...s, dsp } : s)),
+          };
+        }
+        if (target === "bus") {
+          return {
+            ...prev,
+            output_channels: prev.output_channels.map((b) =>
+              b.id === id ? { ...b, dsp } : b,
+            ),
+          };
+        }
+        return {
+          ...prev,
+          external_outputs: prev.external_outputs.map((ext) =>
+            ext.id === id ? { ...ext, dsp } : ext,
+          ),
+        };
+      });
+
+      const key = `${target}:${id}`;
+      dspPendingRef.current.set(key, {
+        target,
+        id,
+        dsp,
+        noticeText: options?.noticeText,
+      });
+
+      const existingTimer = dspTimersRef.current.get(key);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        dspTimersRef.current.delete(key);
+      }
+
+      if (options?.immediate) {
+        void flushNodeDspKey(key);
+      } else {
+        const timer = window.setTimeout(() => {
+          dspTimersRef.current.delete(key);
+          void flushNodeDspKey(key);
+        }, 30);
+        dspTimersRef.current.set(key, timer);
+      }
+    },
+    [flushNodeDspKey],
+  );
+
+  useEffect(() => {
+    const timers = dspTimersRef.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   // ---------- 节点重命名 ----------
 
@@ -788,7 +948,7 @@ function cleanProcessName(name: string): string {
     async (id: string, displayName: string) => {
       await runEdit(
         { op: "set_source_name", id, display_name: displayName },
-        "已重命名音源",
+        tRef.current("notice.sourceRenamed"),
       );
     },
     [runEdit],
@@ -799,7 +959,7 @@ function cleanProcessName(name: string): string {
     async (id: string, displayName: string) => {
       await runEdit(
         { op: "set_output_channel_name", id, display_name: displayName },
-        "已重命名输出通道",
+        tRef.current("notice.channelRenamed"),
       );
     },
     [runEdit],
@@ -810,7 +970,7 @@ function cleanProcessName(name: string): string {
     async (id: string, displayName: string) => {
       await runEdit(
         { op: "set_external_output_name", id, display_name: displayName },
-        "已重命名外部输出",
+        tRef.current("notice.monitorRenamed"),
       );
     },
     [runEdit],
@@ -831,7 +991,7 @@ function cleanProcessName(name: string): string {
           id: sendId,
           channel_map: channelMap,
         },
-        "已更新通道映射（重启引擎生效）",
+        tRef.current("notice.channelMapUpdated"),
       );
     },
     [runEdit],
@@ -854,7 +1014,7 @@ function cleanProcessName(name: string): string {
           endpoint_id: device.id,
           display_name: device.name,
         },
-        "已切换为设备捕获并保留全部连线参数",
+        tRef.current("notice.switchedToDevice"),
       );
     },
     [runEdit],
@@ -875,7 +1035,7 @@ function cleanProcessName(name: string): string {
           endpoint_id: device.id,
           device_name: device.name,
         },
-        `已重新绑定音源为「${device.name}」并保留全部连线参数`,
+        tRef.current("notice.reboundSource", { name: device.name }),
       );
     },
     [runEdit],
@@ -891,7 +1051,7 @@ function cleanProcessName(name: string): string {
           endpoint_id: device.id,
           device_name: device.name,
         },
-        `已重新绑定输出为「${device.name}」并保留全部连线参数`,
+        tRef.current("notice.reboundMonitor", { name: device.name }),
       );
     },
     [runEdit],
@@ -944,15 +1104,17 @@ function cleanProcessName(name: string): string {
         // 需重新拉取引擎状态快照，确保失败界面正确刷新。
         void refreshEngineState();
         const labels: Record<string, string> = {
-          stopped: "已停止",
-          running: "运行中",
-          degraded: "设备异常",
-          reconnecting: "正在重连",
-          failed: "启动失败",
+          stopped: tRef.current("state.stopped"),
+          running: tRef.current("state.running"),
+          degraded: tRef.current("notice.engineStateDegraded"),
+          reconnecting: tRef.current("notice.engineStateReconnecting"),
+          failed: tRef.current("notice.engineStateFailed"),
         };
         const stateKey = payload.state.toLowerCase();
         setNotice({
-          text: `引擎状态：${labels[stateKey] ?? payload.state}`,
+          text: tRef.current("notice.engineState", {
+            state: labels[stateKey] ?? payload.state,
+          }),
           kind: stateKey === "failed" || stateKey === "degraded" ? "error" : "info",
         });
       }),
@@ -964,12 +1126,22 @@ function cleanProcessName(name: string): string {
     );
     register(
       onDeviceLost((endpointId) => {
-        if (active) setNotice({ text: `设备已丢失：${endpointId}`, kind: "error" });
+        if (active) {
+          setNotice({
+            text: tRef.current("notice.deviceLost", { id: endpointId }),
+            kind: "error",
+          });
+        }
       }),
     );
     register(
       onDeviceRestored((endpointId) => {
-        if (active) setNotice({ text: `设备已恢复：${endpointId}`, kind: "info" });
+        if (active) {
+          setNotice({
+            text: tRef.current("notice.deviceRestored", { id: endpointId }),
+            kind: "info",
+          });
+        }
       }),
     );
     register(
@@ -978,10 +1150,13 @@ function cleanProcessName(name: string): string {
         const preview = items
           .slice(0, 2)
           .map((item) => item.display_name)
-          .join("、");
-        const suffix = items.length > 2 ? ` 等 ${items.length} 个设备` : "";
+          .join(", ");
+        const suffix =
+          items.length > 2
+            ? tRef.current("notice.devicesReboundMore", { count: items.length })
+            : "";
         setNotice({
-          text: `已自动重绑硬件设备：${preview}${suffix}`,
+          text: tRef.current("notice.devicesRebound", { preview, suffix }),
           kind: "info",
         });
         void refreshDevices();
@@ -991,7 +1166,10 @@ function cleanProcessName(name: string): string {
     register(
       onProcessRestored((_sourceId, pid) => {
         if (!active) return;
-        setNotice({ text: `进程声源已重新连接 (PID ${pid})`, kind: "info" });
+        setNotice({
+          text: tRef.current("notice.processRestored", { pid }),
+          kind: "info",
+        });
         void refreshAll();
         // 引擎运行中：PID 已变，需重启以用新 PID 重建捕获流
         if (engineStateRef.current.running) {
@@ -1136,6 +1314,7 @@ function cleanProcessName(name: string): string {
       try {
         const next = await apiUpdateSettings({
           theme: patch.theme,
+          language: patch.language,
           start_on_boot: patch.start_on_boot,
           launch_hidden: patch.launch_hidden,
         });
@@ -1162,6 +1341,8 @@ function cleanProcessName(name: string): string {
     presets,
     presetBusy,
     settings,
+    locale,
+    t,
     loadSettings,
     updateSettings,
     refreshPresets,
@@ -1203,6 +1384,7 @@ function cleanProcessName(name: string): string {
     setSendEnabled,
     setSendMuted,
     setSendGain,
+    setNodeDsp,
     renameSource,
     renameOutputChannel,
     renameExternalOutput,

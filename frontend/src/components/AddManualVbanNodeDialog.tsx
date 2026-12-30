@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useI18n } from "../i18n";
 
 /**
  * 手动添加 VBAN 网络节点对话框（mDNS 不可用时的回退路径）。
@@ -20,6 +21,7 @@ export default function AddManualVbanNodeDialog({
     channels?: number;
   }) => void;
 }) {
+  const { t } = useI18n();
   const [name, setName] = useState("");
   const [address, setAddress] = useState("");
   const [port, setPort] = useState("6980");
@@ -30,7 +32,7 @@ export default function AddManualVbanNodeDialog({
   if (!open) return null;
 
   function handleSubmit() {
-    const nameTrim = name.trim() || address.trim() || "网络节点";
+    const nameTrim = name.trim() || address.trim() || t("vban.defaultName");
     const portNum = parseInt(port, 10);
     const rateNum = parseInt(sampleRate, 10);
     const chNum = parseInt(channels, 10);
@@ -55,30 +57,30 @@ export default function AddManualVbanNodeDialog({
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">手动添加网络节点</div>
-        <div className="modal-desc">在 mDNS 不可用或自动发现失败时，手动输入目标电脑的连接信息。</div>
+        <div className="modal-title">{t("vban.title")}</div>
+        <div className="modal-desc">{t("vban.desc")}</div>
 
         <div className="modal-form">
           <label className="modal-field">
-            <span className="modal-label">显示名（可选）</span>
+            <span className="modal-label">{t("vban.nameLabel")}</span>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="如：Studio-推流机"
+              placeholder={t("vban.namePlaceholder")}
               autoFocus
             />
           </label>
           <label className="modal-field">
-            <span className="modal-label">IP 地址 *</span>
+            <span className="modal-label">{t("vban.ipLabel")}</span>
             <input
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              placeholder="如：192.168.1.50"
+              placeholder={t("vban.ipPlaceholder")}
             />
           </label>
           <div className="modal-row">
             <label className="modal-field">
-              <span className="modal-label">VBAN 端口</span>
+              <span className="modal-label">{t("vban.portLabel")}</span>
               <input
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
@@ -86,7 +88,7 @@ export default function AddManualVbanNodeDialog({
               />
             </label>
             <label className="modal-field">
-              <span className="modal-label">采样率 (Hz)</span>
+              <span className="modal-label">{t("vban.sampleRateLabel")}</span>
               <input
                 value={sampleRate}
                 onChange={(e) => setSampleRate(e.target.value)}
@@ -94,7 +96,7 @@ export default function AddManualVbanNodeDialog({
               />
             </label>
             <label className="modal-field">
-              <span className="modal-label">声道数</span>
+              <span className="modal-label">{t("vban.channelsLabel")}</span>
               <input
                 value={channels}
                 onChange={(e) => setChannels(e.target.value)}
@@ -103,18 +105,18 @@ export default function AddManualVbanNodeDialog({
             </label>
           </div>
           <label className="modal-field">
-            <span className="modal-label">流名（可选，默认取显示名）</span>
+            <span className="modal-label">{t("vban.streamLabel")}</span>
             <input
               value={streamName}
               onChange={(e) => setStreamName(e.target.value)}
-              placeholder="留空则使用显示名"
+              placeholder={t("vban.streamPlaceholder")}
             />
           </label>
         </div>
 
         <div className="modal-actions">
           <button type="button" className="btn-secondary" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -122,7 +124,7 @@ export default function AddManualVbanNodeDialog({
             disabled={!address.trim()}
             onClick={handleSubmit}
           >
-            添加
+            {t("common.add")}
           </button>
         </div>
       </div>
