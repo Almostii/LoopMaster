@@ -3,7 +3,7 @@
   <h1>LoopMaster</h1>
   <p>Visual audio routing, per-node FX, and loopback monitoring for Windows</p>
   <p>
-    <img alt="Release" src="https://img.shields.io/badge/version-v1.3.0-2E8B57">
+    <img alt="Release" src="https://img.shields.io/badge/version-v1.3.1-2E8B57">
     <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%2F11-0078D4?logo=windows&amp;logoColor=white">
     <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2.11-24C8DB?logo=tauri&amp;logoColor=white">
     <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?logo=rust&amp;logoColor=white">
@@ -78,8 +78,8 @@ npm run build:installer
 
 Installers are written to `dist-installer/` at the repository root:
 
-- `LoopMaster_1.3.0_x64-setup.exe` (NSIS, recommended)
-- `LoopMaster_1.3.0_x64_zh-CN.msi` (MSI)
+- `LoopMaster_1.3.1_x64-setup.exe` (NSIS, recommended)
+- `LoopMaster_1.3.1_x64_zh-CN.msi` (MSI)
 
 <details>
 <summary>Project structure</summary>
