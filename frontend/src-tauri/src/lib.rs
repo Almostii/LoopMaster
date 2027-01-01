@@ -201,7 +201,24 @@ fn validate_endpoint<'a>(
     Ok(device)
 }
 
+fn reconcile_local_output_mute(state: &AppState, engine_running: bool) {
+    if let Err(err) = state.sync_local_output_mute(engine_running) {
+        log_line(&format!(
+            "local-mute: 同步本机默认播放设备静音状态失败 (running={engine_running}): {err}"
+        ));
+    }
+}
+
 fn forward_event(app: &tauri::AppHandle, event: ServiceEvent) {
+    if let ServiceEvent::StateChanged(s) = &event {
+        if matches!(s, AudioEngineState::Stopped | AudioEngineState::Failed) {
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                if !current_engine_running(&state) {
+                    let _ = state.restore_local_output_mute();
+                }
+            }
+        }
+    }
     let (name, payload) = match event {
         ServiceEvent::StateChanged(s) => ("engine-state-changed", serialize_state(s)),
         ServiceEvent::StatsChanged(stats) => ("engine-stats-changed", serialize_stats(stats)),
@@ -388,13 +405,22 @@ fn start_engine(
     if let Some(old) = state.take_engine() {
         let _ = old.command(EngineCommand::Stop);
     }
-    ensure_engine(&app, &state).map_err(service_error_brief)?;
+    if let Err(err) = ensure_engine(&app, &state).map_err(service_error_brief) {
+        let _ = state.restore_local_output_mute();
+        return Err(err);
+    }
     let engine_slot = state.engine();
     let engine = engine_slot.as_ref().expect("引擎已创建");
-    engine
+    if let Err(err) = engine
         .command(EngineCommand::Start)
-        .map_err(service_error_brief)?;
+        .map_err(service_error_brief)
+    {
+        drop(engine_slot);
+        let _ = state.restore_local_output_mute();
+        return Err(err);
+    }
     drop(engine_slot);
+    reconcile_local_output_mute(&state, true);
     state.bump();
     let bridge_state = state.inner().clone();
     spawn_network_bridge(app, bridge_state);
@@ -419,6 +445,7 @@ fn stop_engine(state: tauri::State<'_, Arc<AppState>>) -> Result<(), ServiceErro
         }),
     };
     drop(engine);
+    let _ = state.restore_local_output_mute();
     if result.is_ok() {
         state.bump();
     }
@@ -754,8 +781,10 @@ pub(crate) fn persist_config(state: &AppState) -> Result<(), ServiceErrorBrief> 
     config.active_preset_id = Some(active_id);
     let settings = state.settings().clone();
     config.ui_state.theme = settings.theme;
+    config.ui_state.language = normalize_language(&settings.language).to_string();
     config.ui_state.start_on_boot = settings.start_on_boot;
     config.ui_state.launch_hidden = settings.launch_hidden;
+    config.ui_state.mute_local_output = settings.mute_local_output;
 
     if let Ok(existing) = AppConfig::load_from(state.config_path()) {
         config.network = existing.network;
@@ -880,6 +909,7 @@ fn finalize_activated_preset(
     }
 
     if graph.sources.is_empty() || graph.sinks.is_empty() || graph.sends.is_empty() {
+        let _ = state.restore_local_output_mute();
         state.bump();
         return Ok(build_preset_report(
             state,
@@ -890,12 +920,14 @@ fn finalize_activated_preset(
 
     if let Some(devices) = devices_opt.as_deref() {
         if let Err(err) = validate_graph_endpoints_with_devices(&graph, devices) {
+            let _ = state.restore_local_output_mute();
             state.bump();
             return Ok(build_preset_report(state, false, Some(err.message)));
         }
     }
 
     if let Err(err) = ensure_engine(app, state).map_err(service_error_brief) {
+        let _ = state.restore_local_output_mute();
         state.bump();
         return Ok(build_preset_report(state, false, Some(err.message)));
     }
@@ -908,10 +940,12 @@ fn finalize_activated_preset(
             .map_err(service_error_brief)
     };
     if let Err(err) = start_res {
+        let _ = state.restore_local_output_mute();
         state.bump();
         return Ok(build_preset_report(state, false, Some(err.message)));
     }
 
+    reconcile_local_output_mute(state, true);
     state.bump();
     spawn_network_bridge(app.clone(), state.clone());
     Ok(build_preset_report(state, true, None))
@@ -1033,6 +1067,7 @@ fn update_settings(
     language: Option<String>,
     start_on_boot: Option<bool>,
     launch_hidden: Option<bool>,
+    mute_local_output: Option<bool>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<AppSettings, ServiceErrorBrief> {
@@ -1057,6 +1092,9 @@ fn update_settings(
     if let Some(v) = launch_hidden {
         settings.launch_hidden = v;
     }
+    if let Some(v) = mute_local_output {
+        settings.mute_local_output = v;
+    }
     if let Err(error) = settings.save_to_config(state.config_path()) {
         if settings.start_on_boot != previous.start_on_boot {
             let _ = set_autostart(&app, previous.start_on_boot);
@@ -1064,6 +1102,9 @@ fn update_settings(
         return Err(config_error_brief(error));
     }
     state.store_settings(settings.clone());
+    if settings.mute_local_output != previous.mute_local_output {
+        reconcile_local_output_mute(&state, current_engine_running(&state));
+    }
     if settings.language != previous.language {
         tray::update_tray_language(&app, &settings.language);
     }
@@ -1691,6 +1732,31 @@ mod tests {
         assert_eq!(loaded.presets.len(), 2);
         assert_eq!(loaded.active_preset_id.as_deref(), Some(p2.id.as_str()));
         assert!(loaded.presets.iter().any(|p| p.name == "直播推流"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_config_preserves_language_and_mute_local_output() {
+        let dir =
+            std::env::temp_dir().join(format!("lm-persist-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+
+        let state = AppState::new(config_path.clone());
+        state.store_settings(AppSettings {
+            theme: "dark".into(),
+            language: "ja".into(),
+            start_on_boot: true,
+            launch_hidden: false,
+            mute_local_output: true,
+        });
+        persist_config(&state).unwrap();
+
+        let loaded = AppConfig::load_from(&config_path).unwrap();
+        assert_eq!(loaded.ui_state.theme(), "dark");
+        assert_eq!(loaded.ui_state.language(), "ja");
+        assert!(loaded.ui_state.mute_local_output);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

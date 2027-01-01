@@ -18,7 +18,9 @@ use loopmaster_audio_core::{BusId, BusSpec, RouteGraph};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use loopmaster_audio_windows::{AudioEngineState, MonitorTapEndpoint};
+use loopmaster_audio_windows::{
+    AudioEngineState, DefaultRenderMuteController, MonitorTapEndpoint, WindowsAudioError,
+};
 
 use crate::command::EngineCommand;
 use crate::config::{
@@ -159,6 +161,8 @@ pub struct AppSettings {
     pub language: String,
     pub start_on_boot: bool,
     pub launch_hidden: bool,
+    #[serde(default)]
+    pub mute_local_output: bool,
 }
 
 impl Default for AppSettings {
@@ -168,6 +172,7 @@ impl Default for AppSettings {
             language: default_language(),
             start_on_boot: false,
             launch_hidden: false,
+            mute_local_output: false,
         }
     }
 }
@@ -181,6 +186,7 @@ impl AppSettings {
                 language: config.ui_state.language().to_string(),
                 start_on_boot: config.ui_state.start_on_boot,
                 launch_hidden: config.ui_state.launch_hidden,
+                mute_local_output: config.ui_state.mute_local_output,
             },
             Err(_) => Self::default(),
         }
@@ -200,6 +206,7 @@ impl AppSettings {
         config.ui_state.language = normalize_language(&self.language).to_string();
         config.ui_state.start_on_boot = self.start_on_boot;
         config.ui_state.launch_hidden = self.launch_hidden;
+        config.ui_state.mute_local_output = self.mute_local_output;
         config.save_to(config_path)
     }
 }
@@ -307,6 +314,8 @@ pub struct StateHub {
     auth: Arc<AuthState>,
     /// 是否要求配对才能访问控制台（运行时可切换；`/ws` 与设备页共用）。
     require_pairing: Arc<AtomicBool>,
+    /// 本机 Windows 默认播放设备静音控制器（引擎运行时按需静音，停机/退出/Drop 自动恢复）。
+    local_mute: DefaultRenderMuteController,
     revision: AtomicU64,
     /// revision 变更通知：只保留最新值，订阅者只关心"变了"。
     notify: watch::Sender<u64>,
@@ -338,6 +347,7 @@ impl StateHub {
             monitor_taps: Mutex::new(Vec::new()),
             auth: Arc::new(AuthState::new(config_path.clone())),
             require_pairing: Arc::new(AtomicBool::new(require_pairing)),
+            local_mute: DefaultRenderMuteController::new(),
             revision: AtomicU64::new(0),
             notify,
             _notify_rx: notify_rx,
@@ -368,6 +378,22 @@ impl StateHub {
 
     pub fn settings(&self) -> MutexGuard<'_, AppSettings> {
         self.settings.lock().expect("设置锁未中毒")
+    }
+
+    /// 按当前 `mute_local_output` 设置与引擎运行状态同步 Windows 默认播放设备静音。
+    pub fn sync_local_output_mute(&self, engine_running: bool) -> Result<bool, WindowsAudioError> {
+        let should_mute = engine_running && self.settings().mute_local_output;
+        if should_mute {
+            self.local_mute.engage()
+        } else {
+            self.local_mute.restore()?;
+            Ok(false)
+        }
+    }
+
+    /// 立即恢复被本程序接管静音的 Windows 默认播放设备（若未接管或原本已静音则无操作）。
+    pub fn restore_local_output_mute(&self) -> Result<(), WindowsAudioError> {
+        self.local_mute.restore()
     }
 
     pub fn identity(&self) -> MutexGuard<'_, NodeIdentityBrief> {
@@ -876,6 +902,7 @@ mod tests {
             language: "ja".into(),
             start_on_boot: true,
             launch_hidden: false,
+            mute_local_output: true,
         };
         settings.save_to_config(&path).unwrap();
         let loaded = AppSettings::load_from_config(&path);
@@ -891,6 +918,7 @@ mod tests {
             language: "xx-INVALID".into(),
             start_on_boot: false,
             launch_hidden: false,
+            mute_local_output: false,
         };
         invalid.save_to_config(&path).unwrap();
         let loaded = AppSettings::load_from_config(&path);

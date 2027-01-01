@@ -8,11 +8,13 @@ use loopmaster_audio_core::{
 use thiserror::Error;
 
 mod format_conversion;
+mod local_mute;
 mod process_icon;
 mod process_loopback;
 mod runtime;
 
 pub use format_conversion::SampleEncoding;
+pub use local_mute::DefaultRenderMuteController;
 pub use process_icon::process_icon_data_uri;
 pub use process_loopback::ProcessLoopbackSource;
 pub use runtime::{
