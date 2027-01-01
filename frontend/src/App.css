@@ -306,10 +306,61 @@ button:disabled {
   align-items: center;
   align-self: stretch;
   height: 100%;
-  gap: 12px;
+  gap: 10px;
 }
 .titlebar-right:not(:has(.window-controls)) {
   padding-right: 14px;
+}
+
+.titlebar-local-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.titlebar-local-mute-btn:hover {
+  background: var(--bg-card-solid);
+  color: var(--text-main);
+  border-color: var(--border-card);
+}
+.titlebar-local-mute-btn.is-armed {
+  background: rgba(217, 119, 6, 0.08);
+  border-color: rgba(217, 119, 6, 0.32);
+  color: #b45309;
+}
+.titlebar-local-mute-btn.is-active {
+  background: rgba(217, 119, 6, 0.16);
+  border-color: rgba(217, 119, 6, 0.48);
+  color: #b45309;
+  font-weight: 600;
+}
+[data-theme="dark"] .titlebar-local-mute-btn.is-armed {
+  background: rgba(251, 191, 36, 0.1);
+  border-color: rgba(251, 191, 36, 0.3);
+  color: #fbbf24;
+}
+[data-theme="dark"] .titlebar-local-mute-btn.is-active {
+  background: rgba(251, 191, 36, 0.18);
+  border-color: rgba(251, 191, 36, 0.46);
+  color: #fbbf24;
+}
+@media (max-width: 780px) {
+  .titlebar-local-mute-btn {
+    padding: 0 7px;
+  }
+  .titlebar-local-mute-label {
+    display: none;
+  }
 }
 
 /* ---------------- 自定义窗口控制按钮 ---------------- */
@@ -477,17 +528,22 @@ button:disabled {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: var(--shadow-sm), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.04);
   transition: all 0.16s ease;
   font-size: 16px;
   font-weight: 400;
   line-height: 1;
   padding: 0;
 }
+.btn-add-node svg {
+  display: block;
+  flex-shrink: 0;
+}
 .btn-add-node:hover {
   background: var(--primary);
-  color: white;
+  color: #ffffff;
   border-color: var(--primary);
+  box-shadow: 0 2px 8px rgba(15, 157, 138, 0.28);
   transform: scale(1.05);
 }
 
@@ -1144,13 +1200,14 @@ button:disabled {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   transition: all 0.15s ease;
 }
 .btn-remove-icon:hover {
   background: #fee2e2;
   color: var(--accent-red);
   border-color: #fca5a5;
+  box-shadow: none;
 }
 
 /* ---------------- 空状态 ---------------- */
@@ -1767,7 +1824,6 @@ button:disabled {
   background: var(--bg-card-subtle);
 }
 
-[data-theme="dark"] .btn-add-node,
 [data-theme="dark"] .btn-add-node-wide,
 [data-theme="dark"] .btn-secondary,
 [data-theme="dark"] .btn-remove-icon,
@@ -1775,6 +1831,22 @@ button:disabled {
 [data-theme="dark"] .about-card,
 [data-theme="dark"] .setting-select {
   background: var(--bg-card);
+}
+[data-theme="dark"] .btn-add-node:hover {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 2px 10px rgba(36, 196, 174, 0.32);
+}
+[data-theme="dark"] .btn-add-node-wide:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-light);
+}
+[data-theme="dark"] .btn-remove-icon:hover {
+  background: rgba(255, 69, 58, 0.16);
+  border-color: rgba(255, 69, 58, 0.45);
+  color: #ff453a;
 }
 
 [data-theme="dark"] .setting-select {

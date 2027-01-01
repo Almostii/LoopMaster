@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
 import ChannelCard from "./components/ChannelCard";
-import Column from "./components/Column";
+import Column, { PlusIcon } from "./components/Column";
 import DspModal from "./components/DspModal";
 import MonitorCard from "./components/MonitorCard";
 import PickerMenu, { type PickerGroup } from "./components/PickerMenu";
@@ -194,6 +194,21 @@ function App() {
   const [manualDialogOpen, setManualDialogOpen] = useState(false);
   // 窗口最大化状态：用于在最大化时移除外层 1px 窗口边框并切换还原图标。
   const [isMaximized, setIsMaximized] = useState(false);
+  // Toast 悬停暂停自动消失（无可见倒计时，结束后直接消失）。
+  const [toastHovered, setToastHovered] = useState(false);
+
+  useEffect(() => {
+    if (!notice) {
+      setToastHovered(false);
+      return;
+    }
+    if (toastHovered) return;
+    const durationMs = notice.kind === "error" ? 5000 : 3000;
+    const timer = window.setTimeout(() => {
+      setNotice(null);
+    }, durationMs);
+    return () => window.clearTimeout(timer);
+  }, [notice, toastHovered, setNotice]);
 
   useEffect(() => {
     if (!isTauriRuntime) return;
@@ -715,19 +730,50 @@ function App() {
     }
   }
 
+  async function handleToggleMuteLocalOutput(nextMuted: boolean) {
+    const updated = await updateSettings({ mute_local_output: nextMuted });
+    if (!updated) return;
+    if (nextMuted) {
+      setNotice({
+        text: t(
+          engineState.running
+            ? "notice.localMuteEnabledActive"
+            : "notice.localMuteEnabledArmed",
+        ),
+        kind: "ok",
+      });
+    } else {
+      setNotice({
+        text: t(
+          engineState.running
+            ? "notice.localMuteDisabledRestored"
+            : "notice.localMuteDisabled",
+        ),
+        kind: "info",
+      });
+    }
+  }
+
   return (
     <I18nProvider preference={settings.language} locale={locale}>
     <div className={`app-container mode-stereo ${isMaximized ? "is-maximized" : ""}`}>
       <TitleBar
         engineState={engineState}
         onToggleEngine={handleToggleEngine}
+        muteLocalOutput={settings.mute_local_output}
+        onToggleMuteLocalOutput={(v) => void handleToggleMuteLocalOutput(v)}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         sidebarCollapsed={sidebarCollapsed}
         isMaximized={isMaximized}
       />
 
       {notice && (
-        <div className={`toast-msg show toast-${notice.kind}`} onClick={() => setNotice(null)}>
+        <div
+          className={`toast-msg show toast-${notice.kind}`}
+          onMouseEnter={() => setToastHovered(true)}
+          onMouseLeave={() => setToastHovered(false)}
+          onClick={() => setNotice(null)}
+        >
           {notice.text}
         </div>
       )}
@@ -798,8 +844,13 @@ function App() {
                 <PickerMenu
                   title={t("picker.sourceMenuTitle")}
                   trigger={
-                    <button className="btn-add-node" title={t("router.addSource")}>
-                      +
+                    <button
+                      type="button"
+                      className="btn-add-node"
+                      title={t("router.addSource")}
+                      aria-label={t("router.addSource")}
+                    >
+                      <PlusIcon />
                     </button>
                   }
                   groups={sourceGroups}
@@ -889,8 +940,13 @@ function App() {
                 <PickerMenu
                   title={t("picker.monitorMenuTitle")}
                   trigger={
-                    <button className="btn-add-node" title={t("router.addMonitor")}>
-                      +
+                    <button
+                      type="button"
+                      className="btn-add-node"
+                      title={t("router.addMonitor")}
+                      aria-label={t("router.addMonitor")}
+                    >
+                      <PlusIcon />
                     </button>
                   }
                   groups={externalGroups}

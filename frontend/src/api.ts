@@ -32,6 +32,7 @@ const emptySettings: AppSettings = {
   language: "auto",
   start_on_boot: false,
   launch_hidden: false,
+  mute_local_output: false,
 };
 
 const emptyEngineStats: EngineStatsEvent = {
@@ -431,6 +432,7 @@ export function updateSettings(patch: {
   language?: string;
   start_on_boot?: boolean;
   launch_hidden?: boolean;
+  mute_local_output?: boolean;
 }): Promise<AppSettings> {
   if (!isTauriRuntime) return Promise.resolve(emptySettings);
   return invoke<AppSettings>("update_settings", {
@@ -438,6 +440,7 @@ export function updateSettings(patch: {
     language: patch.language,
     startOnBoot: patch.start_on_boot,
     launchHidden: patch.launch_hidden,
+    muteLocalOutput: patch.mute_local_output,
   });
 }
 

@@ -139,6 +139,7 @@ export interface AppSettings {
   language: "auto" | "zh-CN" | "en" | "ja";
   start_on_boot: boolean;
   launch_hidden: boolean;
+  mute_local_output: boolean;
 }
 
 export interface SendBrief {

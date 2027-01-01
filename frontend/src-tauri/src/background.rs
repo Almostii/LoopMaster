@@ -168,6 +168,7 @@ pub(crate) fn shutdown_app_resources(state: &AppState) {
         let _ = engine.command(EngineCommand::Stop);
         drop(engine);
     }
+    let _ = state.restore_local_output_mute();
     stop_network_bridge(state);
     if let Some(web) = state.web().take() {
         web.shutdown();
