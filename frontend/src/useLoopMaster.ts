@@ -84,6 +84,7 @@ export function useLoopMaster() {
     language: "auto",
     start_on_boot: false,
     launch_hidden: false,
+    mute_local_output: false,
   });
 
   const locale = useResolvedLocale(settings.language);
@@ -1317,6 +1318,7 @@ function cleanProcessName(name: string): string {
           language: patch.language,
           start_on_boot: patch.start_on_boot,
           launch_hidden: patch.launch_hidden,
+          mute_local_output: patch.mute_local_output,
         });
         setSettings(next);
         return next;

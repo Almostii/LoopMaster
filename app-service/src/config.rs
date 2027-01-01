@@ -351,6 +351,9 @@ pub struct UiState {
     /// 启动时是否隐藏主窗口（仅驻留系统托盘）。
     #[serde(default)]
     pub launch_hidden: bool,
+    /// 引擎运行时是否自动静音 Windows 默认播放设备（用于仅网络端播放，停机/退出自动恢复）。
+    #[serde(default)]
+    pub mute_local_output: bool,
 }
 
 impl UiState {
